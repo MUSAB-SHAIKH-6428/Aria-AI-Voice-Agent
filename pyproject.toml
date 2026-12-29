@@ -7,7 +7,14 @@ authors = [
     { name = "Musab Shaikh", email = "233562398+MUSAB-SHAIKH-6428@users.noreply.github.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "fastapi>=0.170.0",
+    "psycopg[binary]>=3.3.11",
+    "pydantic-settings>=2.16.4",
+    "python-dotenv",
+    "sqlalchemy>=2.1.10",
+    "uvicorn[standard]>=0.58.0",
+]
 
 [project.scripts]
 ai-talking-agent = "ai_talking_agent:main"

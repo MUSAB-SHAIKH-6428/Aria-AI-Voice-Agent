@@ -3,12 +3,15 @@ from ai_talking_agent.business_tools import (
     cancel_order,
     transfer_to_human,
 )
+import os
+import secrets
 from datetime import datetime, timezone
 from typing import Literal
 from uuid import UUID
 import json
 
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, Header
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -22,6 +25,65 @@ app = FastAPI(
     description="Backend API for Aura Skincare's AI voice assistant",
     version="1.0.0",
 )
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+# auth function
+
+def verify_vapi_tool_secret(
+    x_aria_tool_secret: str | None = Header(
+        default=None,
+        alias="X-Aria-Tool-Secret",
+    ),
+):
+    expected_secret = os.getenv("VAPI_TOOL_SECRET")
+
+    if not expected_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="Tool authentication is not configured.",
+        )
+
+    if (
+        not x_aria_tool_secret
+        or not secrets.compare_digest(
+            x_aria_tool_secret,
+            expected_secret,
+        )
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized tool request.",
+        )
+
+# translating VAPI call ID to database call id
+
+def get_internal_call_id(db: Session, vapi_call_id: str):
+    result = db.execute(
+        text("""
+            SELECT call_id
+            FROM calls
+            WHERE vapi_call_id = :vapi_call_id
+        """),
+        {"vapi_call_id": vapi_call_id},
+    ).scalar_one_or_none()
+
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Call record not found. Start the call record before using tools.",
+        )
+
+    return result
+
 
 # Request models to validate json before the endpoint function even runs
 
@@ -50,6 +112,8 @@ class OrderLookupRequest(BaseModel):
     order_id: str
     phone_last4: str
 
+class AttachVapiCallRequest(BaseModel):
+    vapi_call_id: str = Field(min_length=1)
 
 class CancelOrderRequest(BaseModel):
     order_id: str
@@ -141,6 +205,32 @@ def get_orders(db: Session = Depends(get_db)):
 
 
 # Call lifecycle
+
+@app.patch("/calls/{call_id}/vapi-id")
+def attach_vapi_call_id(
+    call_id: UUID,
+    payload: AttachVapiCallRequest,
+    db: Session = Depends(get_db),
+):
+    result = db.execute(
+        text("""
+            UPDATE calls
+            SET vapi_call_id = :vapi_call_id
+            WHERE call_id = :call_id
+            RETURNING call_id, vapi_call_id
+        """),
+        {
+            "call_id": str(call_id),
+            "vapi_call_id": payload.vapi_call_id,
+        },
+    ).mappings().first()
+
+    if not result:
+        raise HTTPException(status_code=404, detail="Call record not found")
+
+    db.commit()
+
+    return dict(result)
 
 @app.post("/calls", status_code=201)
 def start_call(
@@ -323,7 +413,7 @@ def end_call(
                         :customer_intent, customer_intent
                     ),
                     order_id = COALESCE(:order_id, order_id),
-                    customer_verified = :customer_verified,
+                    customer_verified = customer_verified OR :customer_verified,
                     resolution_status = :resolution_status,
                     handed_off_to_human = :handed_off_to_human,
                     language = COALESCE(:language, language),
@@ -477,17 +567,19 @@ def get_call_details(
 @app.post("/tools/get-order-details")
 def order_lookup(
     request: OrderLookupRequest,
-    call_id: UUID,
+    vapi_call_id: str,
+    _: None = Depends(verify_vapi_tool_secret),
     db: Session = Depends(get_db),
 ):
     try:
+        internal_call_id = get_internal_call_id(db, vapi_call_id)
+
         result = get_order_details(
             db=db,
             order_id=request.order_id,
             phone_last4=request.phone_last4,
         )
 
-        # Record the tool call without storing the customer's phone digits.
         db.execute(
             text("""
                 INSERT INTO tool_executions (
@@ -506,9 +598,9 @@ def order_lookup(
                 )
             """),
             {
-                "call_id": call_id,
+                "call_id": internal_call_id,
                 "arguments": json.dumps({
-                    "order_id": request.order_id
+                    "order_id": request.order_id,
                 }),
                 "result": json.dumps(result),
                 "execution_status": (
@@ -527,7 +619,7 @@ def order_lookup(
                     WHERE call_id = :call_id
                 """),
                 {
-                    "call_id": call_id,
+                    "call_id": internal_call_id,
                     "order_id": request.order_id.strip().upper(),
                 },
             )
@@ -535,11 +627,14 @@ def order_lookup(
         db.commit()
         return result
 
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception:
         db.rollback()
         raise HTTPException(
             status_code=500,
-            detail="Order lookup failed",
+            detail="Order lookup failed.",
         )
 
 
@@ -548,10 +643,13 @@ def order_lookup(
 @app.post("/tools/cancel-order")
 def order_cancellation(
     request: CancelOrderRequest,
-    call_id: UUID,
+    vapi_call_id: str,
+    _: None = Depends(verify_vapi_tool_secret),
     db: Session = Depends(get_db),
 ):
     try:
+        internal_call_id = get_internal_call_id(db, vapi_call_id)
+
         result = cancel_order(
             db=db,
             order_id=request.order_id,
@@ -577,7 +675,7 @@ def order_cancellation(
                 )
             """),
             {
-                "call_id": call_id,
+                "call_id": internal_call_id,
                 "arguments": json.dumps({
                     "order_id": request.order_id,
                     "confirmed": request.confirmed,
@@ -601,7 +699,7 @@ def order_cancellation(
                     WHERE call_id = :call_id
                 """),
                 {
-                    "call_id": call_id,
+                    "call_id": internal_call_id,
                     "order_id": request.order_id.strip().upper(),
                 },
             )
@@ -609,35 +707,43 @@ def order_cancellation(
         db.commit()
         return result
 
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception:
         db.rollback()
         raise HTTPException(
             status_code=500,
-            detail="Order cancellation failed",
+            detail="Order cancellation failed.",
         )
 
 
 # Business tool: human handoff
 
-
 @app.post("/tools/transfer-to-human")
 def human_handoff(
     request: HumanHandoffRequest,
-    call_id: UUID,
+    vapi_call_id: str,
+    _: None = Depends(verify_vapi_tool_secret),
     db: Session = Depends(get_db),
 ):
     try:
+        internal_call_id = get_internal_call_id(db, vapi_call_id)
+
         return transfer_to_human(
             db=db,
-            call_id=str(call_id),
+            call_id=str(internal_call_id),
             reason=request.reason,
             summary=request.summary,
             order_id=request.order_id,
         )
 
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception:
         db.rollback()
         raise HTTPException(
             status_code=500,
-            detail="Unable to initiate human handoff",
+            detail="Unable to initiate human handoff.",
         )

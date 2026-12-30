@@ -30,22 +30,32 @@ app = FastAPI(
     version="1.0.0",
 )
 
-_cors_origins_env = os.getenv("CORS_ORIGINS", "")
-ALLOWED_ORIGINS = [
-    origin.strip()
-    for origin in _cors_origins_env.split(",")
-    if origin.strip()
-] or [
+DEFAULT_CORS_ORIGINS = [
+    "https://aria-ai-voice-agent-xi.vercel.app",
     "http://localhost:5173",
     "http://127.0.0.1:5173",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
 ]
+_cors_origins_env = os.getenv("CORS_ORIGINS", "")
+_env_cors_origins = [
+    origin.strip().rstrip("/")
+    for origin in _cors_origins_env.split(",")
+    if origin.strip()
+]
+ALLOWED_ORIGINS = list(dict.fromkeys([*DEFAULT_CORS_ORIGINS, *_env_cors_origins]))
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Aria-Call-Token",
+        "X-Aria-Manager-Key",
+    ],
 )
 # auth functions
 

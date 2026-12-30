@@ -8,6 +8,7 @@ from collections import defaultdict, deque
 import hashlib
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -19,7 +20,7 @@ import json
 
 from fastapi import FastAPI, Depends, HTTPException, Header, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -307,6 +308,14 @@ def log_tool_timing(tool_name: str, outcome: str, total_ms: float, db_ms: float)
 
 
 # Request models to validate json before the endpoint function even runs
+WORDS = {"ZERO":"0","OH":"0","ONE":"1","TWO":"2","THREE":"3","FOUR":"4","FIVE":"5","SIX":"6","SEVEN":"7","EIGHT":"8","NINE":"9"}
+
+def clean_order_id(v: str) -> str:
+    s = v.strip().upper()
+    for word, digit in WORDS.items():
+        s = re.sub(rf"\b{word}\b", digit, s)
+    digits = "".join(re.findall(r"\d", s))
+    return f"ORD-{digits}" if len(digits) >= 3 else v.strip().upper()
 
 class StartCallRequest(BaseModel):
     vapi_call_id: str | None = None
@@ -333,7 +342,7 @@ class ToolExecutionRequest(BaseModel):
 class OrderLookupRequest(BaseModel):
     order_id: str
     phone_last4: str
-
+    _clean = field_validator("order_id")(clean_order_id)
 class AttachVapiCallRequest(BaseModel):
     vapi_call_id: str = Field(min_length=1)
 
@@ -341,7 +350,7 @@ class CancelOrderRequest(BaseModel):
     order_id: str
     phone_last4: str
     confirmed: bool
-
+    _clean = field_validator("order_id")(clean_order_id)
 
 class HumanHandoffRequest(BaseModel):
     reason: str
@@ -418,6 +427,10 @@ def build_aria_system_prompt(settings: ManagerSettingsPayload) -> str:
     return (
         "You are Aria, the AI customer support assistant for Aura Skincare. "
         "Be helpful, accurate, and concise for voice conversations. "
+        "Order IDs look like ORD-101. Always pass them to tools in that format. "
+        "Store policy: shipping is Rs 50 below Rs 499, free from Rs 499. "
+        "Delivery takes 3-5 business days. Returns within 7 days, only unopened, unused, in original packaging. "
+        "Out for Delivery orders cannot be cancelled, but the customer may refuse the parcel at the door. "
         + build_aria_behavior_instructions(settings)
     )
 
@@ -470,7 +483,7 @@ def sync_vapi_assistant_settings(settings: ManagerSettingsPayload) -> tuple[bool
         transcriber_cfg.update(
             {
                 "provider": "deepgram",
-                "model": "nova-2",
+                "model": "nova-3",
                 "language": {"English": "en", "Hindi": "hi"}.get(settings.language, "multi"),
             }
         )

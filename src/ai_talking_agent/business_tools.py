@@ -99,6 +99,7 @@ def cancel_order(
     order_id: str,
     phone_last4: str,
     confirmed: bool,
+    commit: bool = True,
 ) -> dict:
     """
     Cancel an order only when:
@@ -123,7 +124,7 @@ def cancel_order(
             "message": "Please provide the last four digits of your registered phone number.",
         }
 
-    if not confirmed:
+    if confirmed is not True:
         return {
             "success": False,
             "confirmation_required": True,
@@ -149,7 +150,8 @@ def cancel_order(
         ).mappings().first()
 
         if not order:
-            db.rollback()
+            if commit:
+                db.rollback()
             return {
                 "success": False,
                 "message": "I could not find that order. Please check the order ID.",
@@ -157,7 +159,8 @@ def cancel_order(
 
         # Verify identity before revealing or changing order information.
         if order["phone_last4"] != phone_last4:
-            db.rollback()
+            if commit:
+                db.rollback()
             return {
                 "success": False,
                 "verified": False,
@@ -165,7 +168,8 @@ def cancel_order(
             }
 
         if order["status"] != "Processing":
-            db.rollback()
+            if commit:
+                db.rollback()
             return {
                 "success": False,
                 "verified": True,
@@ -189,7 +193,8 @@ def cancel_order(
             {"order_id": order_id},
         )
 
-        db.commit()
+        if commit:
+            db.commit()
 
         return {
             "success": True,
@@ -202,7 +207,8 @@ def cancel_order(
         }
 
     except Exception:
-        db.rollback()
+        if commit:
+            db.rollback()
         raise
 
 # records the handoff reason and summary in the call record and tool history
@@ -213,6 +219,8 @@ def transfer_to_human(
     reason: str,
     summary: str,
     order_id: str | None = None,
+    known_order_id: str | None = None,
+    call_verified_exists: bool = False,
 ) -> dict:
     """
     Simulate a human handoff and save the context
@@ -221,35 +229,93 @@ def transfer_to_human(
 
     reason = reason.strip() if reason else ""
     summary = summary.strip() if summary else ""
+    cleaned_order_id = (
+        order_id.strip().upper()
+        if order_id and order_id.strip()
+        else None
+    )
+
+    if call_verified_exists:
+        existing_order_id = known_order_id
+    else:
+        call = db.execute(
+            text("""
+                SELECT call_id, order_id
+                FROM calls
+                WHERE call_id = :call_id
+            """),
+            {"call_id": call_id},
+        ).mappings().first()
+
+        if not call:
+            return {
+                "success": False,
+                "message": "Call record not found.",
+            }
+        existing_order_id = call["order_id"]
+
+    def reject_handoff(message: str, audit_order_id: str | None) -> dict:
+        result = {
+            "success": False,
+            "message": message,
+        }
+        try:
+            db.execute(
+                text("""
+                    INSERT INTO tool_executions (
+                        call_id,
+                        tool_name,
+                        arguments,
+                        result,
+                        execution_status
+                    )
+                    VALUES (
+                        :call_id,
+                        'transfer_to_human',
+                        CAST(:arguments AS jsonb),
+                        CAST(:result AS jsonb),
+                        'REJECTED'
+                    )
+                """),
+                {
+                    "call_id": call_id,
+                    "arguments": json.dumps({
+                        "reason": reason,
+                        "order_id": audit_order_id,
+                    }),
+                    "result": json.dumps(result),
+                },
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        return result
 
     if not reason:
-        return {
-            "success": False,
-            "message": "A handoff reason is required.",
-        }
+        return reject_handoff(
+            "A handoff reason is required.",
+            cleaned_order_id or existing_order_id,
+        )
 
     if not summary:
-        return {
-            "success": False,
-            "message": "A short handoff summary is required.",
-        }
+        return reject_handoff(
+            "A short handoff summary is required.",
+            cleaned_order_id or existing_order_id,
+        )
 
-    call = db.execute(
-        text("""
-            SELECT call_id, order_id
-            FROM calls
-            WHERE call_id = :call_id
-        """),
-        {"call_id": call_id},
-    ).mappings().first()
+    if cleaned_order_id is not None:
+        order_exists = db.execute(
+            text("SELECT 1 FROM orders WHERE order_id = :order_id"),
+            {"order_id": cleaned_order_id},
+        ).scalar()
+        if not order_exists:
+            return reject_handoff(
+                "I could not find that order. Please check the order ID.",
+                cleaned_order_id,
+            )
 
-    if not call:
-        return {
-            "success": False,
-            "message": "Call record not found.",
-        }
-
-    final_order_id = order_id or call["order_id"]
+    final_order_id = cleaned_order_id or existing_order_id
 
     try:
         db.execute(

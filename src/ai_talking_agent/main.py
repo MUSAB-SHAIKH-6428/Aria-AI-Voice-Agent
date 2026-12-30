@@ -3,14 +3,18 @@ from ai_talking_agent.business_tools import (
     cancel_order,
     transfer_to_human,
 )
+from sqlalchemy.exc import IntegrityError
+import hashlib
+import logging
 import os
 import secrets
+import time
 from datetime import datetime, timezone
 from typing import Literal
 from uuid import UUID
 import json
 
-from fastapi import FastAPI, Depends, HTTPException, Header
+from fastapi import FastAPI, Depends, HTTPException, Header, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -26,17 +30,117 @@ app = FastAPI(
     version="1.0.0",
 )
 
+_cors_origins_env = os.getenv("CORS_ORIGINS", "")
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in _cors_origins_env.split(",")
+    if origin.strip()
+] or [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
-# auth function
+# auth functions
+
+def hash_call_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def extract_manager_token(
+    authorization: str | None,
+    x_aria_manager_key: str | None,
+) -> str | None:
+    if authorization:
+        parts = authorization.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            token = parts[1].strip()
+            if token:
+                return token
+    if x_aria_manager_key and x_aria_manager_key.strip():
+        return x_aria_manager_key.strip()
+    return None
+
+
+def verify_manager_access(
+    authorization: str | None = Header(default=None),
+    x_aria_manager_key: str | None = Header(
+        default=None,
+        alias="X-Aria-Manager-Key",
+    ),
+) -> str:
+    expected_key = os.getenv("MANAGER_API_KEY")
+
+    if not expected_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Manager authentication is not configured.",
+        )
+
+    provided = extract_manager_token(authorization, x_aria_manager_key)
+    if not provided or not secrets.compare_digest(provided, expected_key):
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized manager request.",
+        )
+
+    return "manager"
+
+
+def verify_call_access(
+    call_id: UUID,
+    db: Session,
+    x_aria_call_token: str | None,
+    authorization: str | None,
+    x_aria_manager_key: str | None,
+) -> str:
+    manager_token = extract_manager_token(authorization, x_aria_manager_key)
+    expected_manager_key = os.getenv("MANAGER_API_KEY")
+
+    if manager_token is not None:
+        if not expected_manager_key:
+            raise HTTPException(
+                status_code=503,
+                detail="Manager authentication is not configured.",
+            )
+        if secrets.compare_digest(manager_token, expected_manager_key):
+            return "manager"
+        if not x_aria_call_token:
+            raise HTTPException(
+                status_code=401,
+                detail="Unauthorized manager request.",
+            )
+
+    if not x_aria_call_token or not x_aria_call_token.strip():
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required.",
+        )
+
+    stored_hash = db.execute(
+        text("""
+            SELECT session_token_hash
+            FROM calls
+            WHERE call_id = :call_id
+        """),
+        {"call_id": call_id},
+    ).scalar_one_or_none()
+
+    provided_hash = hash_call_token(x_aria_call_token.strip())
+    if not stored_hash or not secrets.compare_digest(provided_hash, stored_hash):
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: invalid call access token.",
+        )
+
+    return "call_owner"
+
 
 def verify_vapi_tool_secret(
     x_aria_tool_secret: str | None = Header(
@@ -64,25 +168,65 @@ def verify_vapi_tool_secret(
             detail="Unauthorized tool request.",
         )
 
+logger = logging.getLogger("aria.tools")
+
 # translating VAPI call ID to database call id
 
-def get_internal_call_id(db: Session, vapi_call_id: str):
-    result = db.execute(
-        text("""
-            SELECT call_id
-            FROM calls
-            WHERE vapi_call_id = :vapi_call_id
-        """),
-        {"vapi_call_id": vapi_call_id},
-    ).scalar_one_or_none()
+CALL_ID_RETRY_DELAYS = (0.15, 0.25, 0.4)
 
-    if result is None:
+
+def get_internal_call_context(
+    db: Session,
+    vapi_call_id: str,
+    retry_delays: tuple[float, ...] = CALL_ID_RETRY_DELAYS,
+):
+    cleaned = vapi_call_id.strip() if vapi_call_id else ""
+    if not cleaned:
         raise HTTPException(
             status_code=404,
             detail="Call record not found. Start the call record before using tools.",
         )
 
-    return result
+    attempts = (0.0, *retry_delays)
+    for idx, delay in enumerate(attempts):
+        if delay > 0:
+            time.sleep(delay)
+        row = db.execute(
+            text("""
+                SELECT call_id, order_id
+                FROM calls
+                WHERE vapi_call_id = :vapi_call_id
+            """),
+            {"vapi_call_id": cleaned},
+        ).mappings().first()
+        if row is not None:
+            return row
+        if idx < len(attempts) - 1:
+            # Clear read snapshot before retrying so newly committed PATCH /vapi-id is visible.
+            db.rollback()
+
+    raise HTTPException(
+        status_code=404,
+        detail="Call record not found. Start the call record before using tools.",
+    )
+
+
+def get_internal_call_id(
+    db: Session,
+    vapi_call_id: str,
+    retry_delays: tuple[float, ...] = CALL_ID_RETRY_DELAYS,
+):
+    return get_internal_call_context(db, vapi_call_id, retry_delays=retry_delays)["call_id"]
+
+
+def log_tool_timing(tool_name: str, outcome: str, total_ms: float, db_ms: float) -> None:
+    logger.info(
+        "tool=%s outcome=%s total_ms=%.1f db_ms=%.1f",
+        tool_name,
+        outcome,
+        total_ms,
+        db_ms,
+    )
 
 
 # Request models to validate json before the endpoint function even runs
@@ -96,6 +240,7 @@ class TranscriptMessageRequest(BaseModel):
     speaker: Literal["CUSTOMER", "ARIA", "SYSTEM"]
     message_text: str = Field(min_length=1)
     response_time_ms: int | None = Field(default=None, ge=0)
+    client_message_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class ToolExecutionRequest(BaseModel):
@@ -140,6 +285,74 @@ class EndCallRequest(BaseModel):
     call_summary: str | None = None
 
 
+class ManagerSettingsPayload(BaseModel):
+    speed: float = Field(default=1.0, ge=0.7, le=1.3)
+    tone: Literal["Friendly", "Formal", "Empathetic"] = "Friendly"
+    voice: Literal["nova", "shimmer", "alloy"] = "nova"
+    language: Literal["Auto-detect", "English", "Hindi", "Hinglish"] = "Auto-detect"
+    reply_length: Literal["Short", "Detailed"] = "Short"
+    custom_instructions: str = Field(default="", max_length=1000)
+
+
+DEFAULT_MANAGER_SETTINGS = ManagerSettingsPayload()
+
+TONE_GUIDANCE = {
+    "Friendly": "Use a warm, upbeat, approachable tone with natural conversational phrasing.",
+    "Formal": "Use a polite, structured, professional tone without casual slang.",
+    "Empathetic": "Acknowledge the customer's frustration or concern first with a calm, reassuring tone.",
+}
+
+LANGUAGE_GUIDANCE = {
+    "Auto-detect": "Match the customer's language automatically (English, Hindi, or Hinglish) and switch immediately if they switch.",
+    "English": "Respond in clear, natural English unless the customer explicitly asks to switch.",
+    "Hindi": "Respond in natural, polite Hindi (Devanagari/spoken Hindi).",
+    "Hinglish": "Respond in natural conversational Hinglish (Hindi + everyday English words).",
+}
+
+REPLY_LENGTH_GUIDANCE = {
+    "Short": "Keep replies brief (1-2 concise sentences) suitable for voice.",
+    "Detailed": "Provide thorough, step-by-step explanations while staying clear and spoken-friendly.",
+}
+
+
+def build_aria_behavior_instructions(settings: ManagerSettingsPayload) -> str:
+    custom = settings.custom_instructions.strip()
+    parts = [
+        "MANDATORY POLICY PRECEDENCE: Aura Skincare business policies, order verification "
+        "(order ID + last 4 phone digits), Processing-only cancellation rules, no-medical-advice "
+        "safety restrictions, and human-handoff rules ALWAYS override any custom instructions below.",
+        "TOOL & FACT GUARDRAILS: Never invent or guess order IDs, product details, prices, tracking "
+        "numbers, or delivery dates. Report only authoritative values returned by backend tools, and "
+        "never claim a lookup, cancellation, or handoff succeeded unless the tool returned success=true. "
+        "Never give medical or skin-treatment advice (recommend consulting a doctor). Never promise "
+        "direct refunds; explain the 7-day unopened return policy or escalate via transfer_to_human.",
+        f"Tone ({settings.tone}): {TONE_GUIDANCE[settings.tone]}",
+        f"Language ({settings.language}): {LANGUAGE_GUIDANCE[settings.language]}",
+        f"Reply length ({settings.reply_length}): {REPLY_LENGTH_GUIDANCE[settings.reply_length]}",
+    ]
+    if custom:
+        parts.append(
+            f"Manager custom instructions (apply ONLY when consistent with mandatory policies): {custom}"
+        )
+    return " ".join(parts)
+
+
+def serialize_manager_settings(row: dict) -> dict:
+    payload = ManagerSettingsPayload(
+        speed=round(float(row["speed"]), 1),
+        tone=row["tone"],
+        voice=row["voice"],
+        language=row["language"],
+        reply_length=row["reply_length"],
+        custom_instructions=row["custom_instructions"] or "",
+    )
+    return {
+        **payload.model_dump(),
+        "updated_at": row.get("updated_at"),
+        "behavior_instructions": build_aria_behavior_instructions(payload),
+    }
+
+
 # Basic endpoints
 
 
@@ -170,7 +383,10 @@ def health_check(db: Session = Depends(get_db)):
 
 
 @app.get("/orders")
-def get_orders(db: Session = Depends(get_db)):
+def get_orders(
+    _: str = Depends(verify_manager_access),
+    db: Session = Depends(get_db),
+):
     query = text("""
         SELECT
             order_id,
@@ -203,6 +419,110 @@ def get_orders(db: Session = Depends(get_db)):
         )
 
 
+@app.get("/manager-settings")
+def get_manager_settings(db: Session = Depends(get_db)):
+    try:
+        row = db.execute(
+            text("""
+                SELECT speed, tone, voice, language, reply_length, custom_instructions, updated_at
+                FROM manager_settings
+                WHERE id = 1
+            """)
+        ).mappings().first()
+
+        if not row:
+            return serialize_manager_settings(DEFAULT_MANAGER_SETTINGS.model_dump())
+
+        return serialize_manager_settings(dict(row))
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to load manager settings",
+        )
+
+
+@app.put("/manager-settings")
+def update_manager_settings(
+    request: ManagerSettingsPayload,
+    _: str = Depends(verify_manager_access),
+    db: Session = Depends(get_db),
+):
+    cleaned_custom = request.custom_instructions.strip()
+    rounded_speed = round(request.speed, 1)
+    try:
+        row = db.execute(
+            text("""
+                INSERT INTO manager_settings (
+                    id, speed, tone, voice, language, reply_length, custom_instructions, updated_at
+                )
+                VALUES (
+                    1, :speed, :tone, :voice, :language, :reply_length, :custom_instructions, NOW()
+                )
+                ON CONFLICT (id) DO UPDATE SET
+                    speed = EXCLUDED.speed,
+                    tone = EXCLUDED.tone,
+                    voice = EXCLUDED.voice,
+                    language = EXCLUDED.language,
+                    reply_length = EXCLUDED.reply_length,
+                    custom_instructions = EXCLUDED.custom_instructions,
+                    updated_at = NOW()
+                RETURNING speed, tone, voice, language, reply_length, custom_instructions, updated_at
+            """),
+            {
+                "speed": rounded_speed,
+                "tone": request.tone,
+                "voice": request.voice,
+                "language": request.language,
+                "reply_length": request.reply_length,
+                "custom_instructions": cleaned_custom,
+            },
+        ).mappings().one()
+        db.commit()
+        return serialize_manager_settings(dict(row))
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to save manager settings",
+        )
+
+
+@app.post("/manager-settings/reset")
+def reset_manager_settings(
+    _: str = Depends(verify_manager_access),
+    db: Session = Depends(get_db),
+):
+    try:
+        row = db.execute(
+            text("""
+                INSERT INTO manager_settings (
+                    id, speed, tone, voice, language, reply_length, custom_instructions, updated_at
+                )
+                VALUES (
+                    1, :speed, :tone, :voice, :language, :reply_length, :custom_instructions, NOW()
+                )
+                ON CONFLICT (id) DO UPDATE SET
+                    speed = EXCLUDED.speed,
+                    tone = EXCLUDED.tone,
+                    voice = EXCLUDED.voice,
+                    language = EXCLUDED.language,
+                    reply_length = EXCLUDED.reply_length,
+                    custom_instructions = EXCLUDED.custom_instructions,
+                    updated_at = NOW()
+                RETURNING speed, tone, voice, language, reply_length, custom_instructions, updated_at
+            """),
+            DEFAULT_MANAGER_SETTINGS.model_dump(),
+        ).mappings().one()
+        db.commit()
+        return serialize_manager_settings(dict(row))
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to reset manager settings",
+        )
+
+
 
 # Call lifecycle
 
@@ -210,27 +530,91 @@ def get_orders(db: Session = Depends(get_db)):
 def attach_vapi_call_id(
     call_id: UUID,
     payload: AttachVapiCallRequest,
+    x_aria_call_token: str | None = Header(default=None, alias="X-Aria-Call-Token"),
+    authorization: str | None = Header(default=None),
+    x_aria_manager_key: str | None = Header(default=None, alias="X-Aria-Manager-Key"),
     db: Session = Depends(get_db),
 ):
-    result = db.execute(
-        text("""
-            UPDATE calls
-            SET vapi_call_id = :vapi_call_id
-            WHERE call_id = :call_id
-            RETURNING call_id, vapi_call_id
-        """),
-        {
-            "call_id": str(call_id),
-            "vapi_call_id": payload.vapi_call_id,
-        },
-    ).mappings().first()
+    verify_call_access(
+        call_id,
+        db,
+        x_aria_call_token,
+        authorization,
+        x_aria_manager_key,
+    )
 
-    if not result:
-        raise HTTPException(status_code=404, detail="Call record not found")
+    vapi_call_id = payload.vapi_call_id.strip()
 
-    db.commit()
+    if not vapi_call_id:
+        raise HTTPException(
+            status_code=422,
+            detail="Vapi call ID cannot be empty.",
+        )
 
-    return dict(result)
+    try:
+        result = db.execute(
+            text("""
+                UPDATE calls
+                SET vapi_call_id = :vapi_call_id
+                WHERE call_id = :call_id
+                  AND (
+                      vapi_call_id IS NULL
+                      OR vapi_call_id = :vapi_call_id
+                  )
+                RETURNING call_id, vapi_call_id
+            """),
+            {
+                "call_id": str(call_id),
+                "vapi_call_id": vapi_call_id,
+            },
+        ).mappings().first()
+
+        if not result:
+            existing_call = db.execute(
+                text("""
+                    SELECT call_id, vapi_call_id
+                    FROM calls
+                    WHERE call_id = :call_id
+                """),
+                {"call_id": str(call_id)},
+            ).mappings().first()
+
+            if not existing_call:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Call record not found.",
+                )
+
+            raise HTTPException(
+                status_code=409,
+                detail="A different Vapi call ID is already attached.",
+            )
+
+        db.commit()
+
+        return {
+            "message": "Vapi call ID attached successfully.",
+            "call_id": result["call_id"],
+            "vapi_call_id": result["vapi_call_id"],
+        }
+
+    except HTTPException:
+        db.rollback()
+        raise
+
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="This Vapi call ID is already attached to another call.",
+        )
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to attach Vapi call ID.",
+        )
 
 @app.post("/calls", status_code=201)
 def start_call(
@@ -238,14 +622,19 @@ def start_call(
     db: Session = Depends(get_db),
 ):
     try:
+        call_token = secrets.token_urlsafe(32)
+        session_token_hash = hash_call_token(call_token)
+
         query = text("""
             INSERT INTO calls (
                 vapi_call_id,
-                voice_settings
+                voice_settings,
+                session_token_hash
             )
             VALUES (
                 :vapi_call_id,
-                CAST(:voice_settings AS jsonb)
+                CAST(:voice_settings AS jsonb),
+                :session_token_hash
             )
             RETURNING call_id, started_at
         """)
@@ -255,6 +644,7 @@ def start_call(
             {
                 "vapi_call_id": request.vapi_call_id,
                 "voice_settings": json.dumps(request.voice_settings),
+                "session_token_hash": session_token_hash,
             },
         ).mappings().one()
 
@@ -264,6 +654,7 @@ def start_call(
             "message": "Call started",
             "call_id": result["call_id"],
             "started_at": result["started_at"],
+            "call_token": call_token,
         }
 
     except Exception:
@@ -280,8 +671,26 @@ def start_call(
 def save_message(
     call_id: UUID,
     request: TranscriptMessageRequest,
+    response: Response,
+    x_aria_call_token: str | None = Header(default=None, alias="X-Aria-Call-Token"),
+    authorization: str | None = Header(default=None),
+    x_aria_manager_key: str | None = Header(default=None, alias="X-Aria-Manager-Key"),
     db: Session = Depends(get_db),
 ):
+    verify_call_access(
+        call_id,
+        db,
+        x_aria_call_token,
+        authorization,
+        x_aria_manager_key,
+    )
+
+    client_message_id = (
+        request.client_message_id.strip()
+        if request.client_message_id and request.client_message_id.strip()
+        else None
+    )
+
     try:
         call_exists = db.execute(
             text("SELECT 1 FROM calls WHERE call_id = :call_id"),
@@ -291,36 +700,89 @@ def save_message(
         if not call_exists:
             raise HTTPException(status_code=404, detail="Call not found")
 
-        result = db.execute(
-            text("""
-                INSERT INTO transcript_messages (
-                    call_id,
-                    speaker,
-                    message_text,
-                    response_time_ms
-                )
-                VALUES (
-                    :call_id,
-                    :speaker,
-                    :message_text,
-                    :response_time_ms
-                )
-                RETURNING message_id, timestamp
-            """),
-            {
-                "call_id": call_id,
-                "speaker": request.speaker,
-                "message_text": request.message_text,
-                "response_time_ms": request.response_time_ms,
-            },
-        ).mappings().one()
+        deduplicated = False
+        if client_message_id is not None:
+            result = db.execute(
+                text("""
+                    INSERT INTO transcript_messages (
+                        call_id,
+                        speaker,
+                        message_text,
+                        response_time_ms,
+                        client_message_id
+                    )
+                    VALUES (
+                        :call_id,
+                        :speaker,
+                        :message_text,
+                        :response_time_ms,
+                        :client_message_id
+                    )
+                    ON CONFLICT (call_id, client_message_id)
+                    WHERE client_message_id IS NOT NULL
+                    DO NOTHING
+                    RETURNING message_id, timestamp
+                """),
+                {
+                    "call_id": call_id,
+                    "speaker": request.speaker,
+                    "message_text": request.message_text,
+                    "response_time_ms": request.response_time_ms,
+                    "client_message_id": client_message_id,
+                },
+            ).mappings().first()
+
+            if result is None:
+                result = db.execute(
+                    text("""
+                        SELECT message_id, timestamp
+                        FROM transcript_messages
+                        WHERE call_id = :call_id
+                          AND client_message_id = :client_message_id
+                    """),
+                    {
+                        "call_id": call_id,
+                        "client_message_id": client_message_id,
+                    },
+                ).mappings().one()
+                deduplicated = True
+                response.status_code = 200
+        else:
+            result = db.execute(
+                text("""
+                    INSERT INTO transcript_messages (
+                        call_id,
+                        speaker,
+                        message_text,
+                        response_time_ms
+                    )
+                    VALUES (
+                        :call_id,
+                        :speaker,
+                        :message_text,
+                        :response_time_ms
+                    )
+                    RETURNING message_id, timestamp
+                """),
+                {
+                    "call_id": call_id,
+                    "speaker": request.speaker,
+                    "message_text": request.message_text,
+                    "response_time_ms": request.response_time_ms,
+                },
+            ).mappings().one()
 
         db.commit()
 
         return {
-            "message": "Transcript message saved",
+            "message": (
+                "Transcript message already saved"
+                if deduplicated
+                else "Transcript message saved"
+            ),
             "message_id": result["message_id"],
             "timestamp": result["timestamp"],
+            "deduplicated": deduplicated,
         }
 
     except HTTPException:
@@ -339,6 +801,7 @@ def save_message(
 def save_tool_execution(
     call_id: UUID,
     request: ToolExecutionRequest,
+    _: None = Depends(verify_vapi_tool_secret),
     db: Session = Depends(get_db),
 ):
     try:
@@ -401,29 +864,64 @@ def save_tool_execution(
 def end_call(
     call_id: UUID,
     request: EndCallRequest,
+    x_aria_call_token: str | None = Header(default=None, alias="X-Aria-Call-Token"),
+    authorization: str | None = Header(default=None),
+    x_aria_manager_key: str | None = Header(default=None, alias="X-Aria-Manager-Key"),
     db: Session = Depends(get_db),
 ):
+    verify_call_access(
+        call_id,
+        db,
+        x_aria_call_token,
+        authorization,
+        x_aria_manager_key,
+    )
+
     try:
         result = db.execute(
             text("""
                 UPDATE calls
                 SET
                     ended_at = COALESCE(ended_at, NOW()),
-                    customer_intent = COALESCE(
-                        :customer_intent, customer_intent
-                    ),
+
+                    customer_intent = CASE
+                        WHEN CAST(:customer_intent AS text) IS NULL
+                            OR CAST(:customer_intent AS text) = 'unknown'
+                            THEN customer_intent
+                        ELSE CAST(:customer_intent AS text)
+                    END,
+
                     order_id = COALESCE(:order_id, order_id),
-                    customer_verified = customer_verified OR :customer_verified,
-                    resolution_status = :resolution_status,
-                    handed_off_to_human = :handed_off_to_human,
+
+                    customer_verified =
+                        customer_verified OR :customer_verified,
+
+                    resolution_status = CASE
+                        WHEN resolution_status = 'HANDED_OFF'
+                            THEN resolution_status
+                        WHEN :resolution_status = 'HANDED_OFF'
+                            THEN :resolution_status
+                        WHEN resolution_status = 'RESOLVED'
+                            AND :resolution_status = 'UNRESOLVED'
+                            THEN resolution_status
+                        ELSE :resolution_status
+                    END,
+
+                    handed_off_to_human =
+                        handed_off_to_human OR :handed_off_to_human,
+
                     language = COALESCE(:language, language),
+
                     customer_sentiment = COALESCE(
                         :customer_sentiment, customer_sentiment
                     ),
+
                     call_summary = COALESCE(
                         :call_summary, call_summary
                     )
+
                 WHERE call_id = :call_id
+
                 RETURNING call_id, ended_at
             """),
             {
@@ -462,7 +960,10 @@ def end_call(
 # Call history
 
 @app.get("/calls")
-def get_call_history(db: Session = Depends(get_db)):
+def get_call_history(
+    _: str = Depends(verify_manager_access),
+    db: Session = Depends(get_db),
+):
     try:
         result = db.execute(
             text("""
@@ -502,12 +1003,37 @@ def get_call_history(db: Session = Depends(get_db)):
 @app.get("/calls/{call_id}")
 def get_call_details(
     call_id: UUID,
+    x_aria_call_token: str | None = Header(default=None, alias="X-Aria-Call-Token"),
+    authorization: str | None = Header(default=None),
+    x_aria_manager_key: str | None = Header(default=None, alias="X-Aria-Manager-Key"),
     db: Session = Depends(get_db),
 ):
+    verify_call_access(
+        call_id,
+        db,
+        x_aria_call_token,
+        authorization,
+        x_aria_manager_key,
+    )
+
     try:
         call = db.execute(
             text("""
-                SELECT *
+                SELECT
+                    call_id,
+                    vapi_call_id,
+                    customer_intent,
+                    order_id,
+                    customer_verified,
+                    resolution_status,
+                    handed_off_to_human,
+                    language,
+                    customer_sentiment,
+                    voice_settings,
+                    call_summary,
+                    started_at,
+                    ended_at,
+                    created_at
                 FROM calls
                 WHERE call_id = :call_id
             """),
@@ -571,7 +1097,11 @@ def order_lookup(
     _: None = Depends(verify_vapi_tool_secret),
     db: Session = Depends(get_db),
 ):
+    t_start = time.perf_counter()
+    db_ms = 0.0
+    outcome = "ERROR"
     try:
+        t_db = time.perf_counter()
         internal_call_id = get_internal_call_id(db, vapi_call_id)
 
         result = get_order_details(
@@ -580,38 +1110,33 @@ def order_lookup(
             phone_last4=request.phone_last4,
         )
 
-        db.execute(
-            text("""
-                INSERT INTO tool_executions (
-                    call_id,
-                    tool_name,
-                    arguments,
-                    result,
-                    execution_status
-                )
-                VALUES (
-                    :call_id,
-                    'get_order_details',
-                    CAST(:arguments AS jsonb),
-                    CAST(:result AS jsonb),
-                    :execution_status
-                )
-            """),
-            {
-                "call_id": internal_call_id,
-                "arguments": json.dumps({
-                    "order_id": request.order_id,
-                }),
-                "result": json.dumps(result),
-                "execution_status": (
-                    "SUCCESS" if result["success"] else "REJECTED"
-                ),
-            },
-        )
+        outcome = "SUCCESS" if result["success"] else "REJECTED"
+        audit_params = {
+            "call_id": internal_call_id,
+            "arguments": json.dumps({"order_id": request.order_id}),
+            "result": json.dumps(result),
+            "execution_status": outcome,
+        }
 
         if result.get("verified"):
             db.execute(
                 text("""
+                    WITH ins AS (
+                        INSERT INTO tool_executions (
+                            call_id,
+                            tool_name,
+                            arguments,
+                            result,
+                            execution_status
+                        )
+                        VALUES (
+                            :call_id,
+                            'get_order_details',
+                            CAST(:arguments AS jsonb),
+                            CAST(:result AS jsonb),
+                            :execution_status
+                        )
+                    )
                     UPDATE calls
                     SET
                         order_id = :order_id,
@@ -619,22 +1144,51 @@ def order_lookup(
                     WHERE call_id = :call_id
                 """),
                 {
-                    "call_id": internal_call_id,
+                    **audit_params,
                     "order_id": request.order_id.strip().upper(),
                 },
             )
+        else:
+            db.execute(
+                text("""
+                    INSERT INTO tool_executions (
+                        call_id,
+                        tool_name,
+                        arguments,
+                        result,
+                        execution_status
+                    )
+                    VALUES (
+                        :call_id,
+                        'get_order_details',
+                        CAST(:arguments AS jsonb),
+                        CAST(:result AS jsonb),
+                        :execution_status
+                    )
+                """),
+                audit_params,
+            )
 
         db.commit()
+        db_ms = (time.perf_counter() - t_db) * 1000.0
         return result
 
-    except HTTPException:
+    except HTTPException as exc:
         db.rollback()
+        outcome = "NOT_FOUND" if exc.status_code == 404 else "ERROR"
         raise
     except Exception:
         db.rollback()
         raise HTTPException(
             status_code=500,
             detail="Order lookup failed.",
+        )
+    finally:
+        log_tool_timing(
+            "get_order_details",
+            outcome,
+            (time.perf_counter() - t_start) * 1000.0,
+            db_ms,
         )
 
 
@@ -647,7 +1201,11 @@ def order_cancellation(
     _: None = Depends(verify_vapi_tool_secret),
     db: Session = Depends(get_db),
 ):
+    t_start = time.perf_counter()
+    db_ms = 0.0
+    outcome = "ERROR"
     try:
+        t_db = time.perf_counter()
         internal_call_id = get_internal_call_id(db, vapi_call_id)
 
         result = cancel_order(
@@ -655,66 +1213,127 @@ def order_cancellation(
             order_id=request.order_id,
             phone_last4=request.phone_last4,
             confirmed=request.confirmed,
+            commit=False,
         )
 
-        db.execute(
-            text("""
-                INSERT INTO tool_executions (
-                    call_id,
-                    tool_name,
-                    arguments,
-                    result,
-                    execution_status
-                )
-                VALUES (
-                    :call_id,
-                    'cancel_order',
-                    CAST(:arguments AS jsonb),
-                    CAST(:result AS jsonb),
-                    :execution_status
-                )
-            """),
-            {
-                "call_id": internal_call_id,
-                "arguments": json.dumps({
-                    "order_id": request.order_id,
-                    "confirmed": request.confirmed,
-                }),
-                "result": json.dumps(result),
-                "execution_status": (
-                    "SUCCESS" if result["success"] else "REJECTED"
-                ),
-            },
-        )
+        outcome = "SUCCESS" if result["success"] else "REJECTED"
+        audit_params = {
+            "call_id": internal_call_id,
+            "arguments": json.dumps({
+                "order_id": request.order_id,
+                "confirmed": request.confirmed,
+            }),
+            "result": json.dumps(result),
+            "execution_status": outcome,
+        }
 
         if result["success"]:
             db.execute(
                 text("""
+                    WITH ins AS (
+                        INSERT INTO tool_executions (
+                            call_id,
+                            tool_name,
+                            arguments,
+                            result,
+                            execution_status
+                        )
+                        VALUES (
+                            :call_id,
+                            'cancel_order',
+                            CAST(:arguments AS jsonb),
+                            CAST(:result AS jsonb),
+                            :execution_status
+                        )
+                    )
                     UPDATE calls
                     SET
                         order_id = :order_id,
                         customer_verified = TRUE,
                         customer_intent = 'CANCEL_ORDER',
-                        resolution_status = 'RESOLVED'
+                        resolution_status = CASE
+                            WHEN resolution_status = 'HANDED_OFF'
+                                THEN resolution_status
+                            ELSE 'RESOLVED'
+                        END
                     WHERE call_id = :call_id
                 """),
                 {
-                    "call_id": internal_call_id,
+                    **audit_params,
                     "order_id": request.order_id.strip().upper(),
                 },
             )
+        elif result.get("verified"):
+            db.execute(
+                text("""
+                    WITH ins AS (
+                        INSERT INTO tool_executions (
+                            call_id,
+                            tool_name,
+                            arguments,
+                            result,
+                            execution_status
+                        )
+                        VALUES (
+                            :call_id,
+                            'cancel_order',
+                            CAST(:arguments AS jsonb),
+                            CAST(:result AS jsonb),
+                            :execution_status
+                        )
+                    )
+                    UPDATE calls
+                    SET
+                        order_id = :order_id,
+                        customer_verified = TRUE
+                    WHERE call_id = :call_id
+                """),
+                {
+                    **audit_params,
+                    "order_id": request.order_id.strip().upper(),
+                },
+            )
+        else:
+            db.execute(
+                text("""
+                    INSERT INTO tool_executions (
+                        call_id,
+                        tool_name,
+                        arguments,
+                        result,
+                        execution_status
+                    )
+                    VALUES (
+                        :call_id,
+                        'cancel_order',
+                        CAST(:arguments AS jsonb),
+                        CAST(:result AS jsonb),
+                        :execution_status
+                    )
+                """),
+                audit_params,
+            )
 
         db.commit()
+        db_ms = (time.perf_counter() - t_db) * 1000.0
         return result
 
-    except HTTPException:
+    except HTTPException as exc:
         db.rollback()
+        outcome = "NOT_FOUND" if exc.status_code == 404 else "ERROR"
         raise
     except Exception:
         db.rollback()
         raise HTTPException(
             status_code=500,
             detail="Order cancellation failed.",
+        )
+    finally:
+        log_tool_timing(
+            "cancel_order",
+            outcome,
+            (time.perf_counter() - t_start) * 1000.0,
+            db_ms,
         )
 
 
@@ -727,23 +1346,40 @@ def human_handoff(
     _: None = Depends(verify_vapi_tool_secret),
     db: Session = Depends(get_db),
 ):
+    t_start = time.perf_counter()
+    db_ms = 0.0
+    outcome = "ERROR"
     try:
-        internal_call_id = get_internal_call_id(db, vapi_call_id)
+        t_db = time.perf_counter()
+        call_ctx = get_internal_call_context(db, vapi_call_id)
 
-        return transfer_to_human(
+        result = transfer_to_human(
             db=db,
-            call_id=str(internal_call_id),
+            call_id=str(call_ctx["call_id"]),
             reason=request.reason,
             summary=request.summary,
             order_id=request.order_id,
+            known_order_id=call_ctx["order_id"],
+            call_verified_exists=True,
         )
+        db_ms = (time.perf_counter() - t_db) * 1000.0
+        outcome = "SUCCESS" if result.get("success") else "REJECTED"
+        return result
 
-    except HTTPException:
+    except HTTPException as exc:
         db.rollback()
+        outcome = "NOT_FOUND" if exc.status_code == 404 else "ERROR"
         raise
     except Exception:
         db.rollback()
         raise HTTPException(
             status_code=500,
             detail="Unable to initiate human handoff.",
+        )
+    finally:
+        log_tool_timing(
+            "transfer_to_human",
+            outcome,
+            (time.perf_counter() - t_start) * 1000.0,
+            db_ms,
         )

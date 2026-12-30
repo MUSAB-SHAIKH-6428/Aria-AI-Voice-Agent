@@ -27,29 +27,10 @@ test('normalizeManagerSettings clamps speed and normalizes legacy/invalid values
   assert.equal(normalized.custom_instructions, '  Offer 10% off  ')
 })
 
-test('buildAssistantOverrides produces Vapi-compatible voice, transcriber, metadata, and no prompt overrides', () => {
-  const overrides = buildAssistantOverrides('call-123', {
-    ...DEFAULT_MANAGER_SETTINGS,
-    speed: 1.2,
-    voice: 'alloy',
-    tone: 'Formal',
-    language: 'Hindi',
-    reply_length: 'Detailed',
-    custom_instructions: 'Mention free shipping above 499',
+test('buildAssistantOverrides sends only the call id', () => {
+  assert.deepEqual(buildAssistantOverrides('call-123'), {
+    variableValues: { internal_call_id: 'call-123' },
   })
-
-  assert.deepEqual(overrides.voice, {
-    provider: 'openai',
-    voiceId: 'alloy',
-    speed: 1.2,
-  })
-  assert.deepEqual(overrides.transcriber, {
-    provider: 'deepgram',
-    model: 'nova-2',
-    language: 'hi',
-  })
-  assert.deepEqual(overrides.metadata, { internal_call_id: 'call-123' })
-  assert.deepEqual(overrides.variableValues, { internal_call_id: 'call-123' })
 })
 
 test('mapLanguageToDeepgram maps Auto-detect and Hinglish to multi', () => {

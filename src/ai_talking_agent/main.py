@@ -455,7 +455,27 @@ def sync_vapi_assistant_settings(settings: ManagerSettingsPayload) -> tuple[bool
             updated_messages.insert(0, {"role": "system", "content": system_content})
 
         model_cfg["messages"] = updated_messages
-        patch_body = json.dumps({"model": model_cfg}).encode("utf-8")
+        voice_cfg = dict(assistant_data.get("voice") or {})
+        if voice_cfg.get("provider") != "openai":
+            voice_cfg = {}
+        voice_cfg.update(
+            {"provider": "openai", "voiceId": settings.voice, "speed": settings.speed}
+        )
+
+        transcriber_cfg = dict(assistant_data.get("transcriber") or {})
+        if transcriber_cfg.get("provider") != "deepgram":
+            transcriber_cfg = {}
+        transcriber_cfg.update(
+            {
+                "provider": "deepgram",
+                "model": "nova-2",
+                "language": {"English": "en", "Hindi": "hi"}.get(settings.language, "multi"),
+            }
+        )
+
+        patch_body = json.dumps(
+            {"model": model_cfg, "voice": voice_cfg, "transcriber": transcriber_cfg}
+        ).encode("utf-8")
         patch_req = urllib_request.Request(url, data=patch_body, headers=headers, method="PATCH")
         with urllib_request.urlopen(patch_req, timeout=5):
             pass

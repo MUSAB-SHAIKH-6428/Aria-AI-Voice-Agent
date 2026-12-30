@@ -50,6 +50,7 @@ ALLOWED_ORIGINS = list(dict.fromkeys([*DEFAULT_CORS_ORIGINS, *_env_cors_origins]
 
 app.add_middleware(
     CORSMiddleware,
+    allow_origin_regex=r"https://aria-ai-voice-agent-[a-z0-9]+-musab-c1ac\.vercel\.app",
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],

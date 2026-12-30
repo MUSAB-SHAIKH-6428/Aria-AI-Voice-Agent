@@ -269,7 +269,6 @@ export function mapTranscriptSpeaker(role: unknown): 'CUSTOMER' | 'ARIA' | 'SYST
   return null
 }
 
-
 export function buildAssistantOverrides(
   internalCallId: string,
   settings: ManagerSettings,

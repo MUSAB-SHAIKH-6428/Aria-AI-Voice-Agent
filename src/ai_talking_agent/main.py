@@ -487,8 +487,7 @@ def sync_vapi_assistant_settings(settings: ManagerSettingsPayload) -> tuple[bool
         logger.warning(msg)
         return False, msg
     except (urllib_error.URLError, TimeoutError, ValueError) as exc:
-        msg = f"Vapi assistant sync failed ({type(exc).__name__})."
-        logger.warning(msg)
+        logger.warning("Vapi said: %s", exc.read().decode(errors="replace")[:500])
         return False, msg
 
 

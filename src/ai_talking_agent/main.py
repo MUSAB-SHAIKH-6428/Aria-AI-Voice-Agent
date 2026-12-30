@@ -4,17 +4,20 @@ from ai_talking_agent.business_tools import (
     transfer_to_human,
 )
 from sqlalchemy.exc import IntegrityError
+from collections import defaultdict, deque
 import hashlib
 import logging
 import os
 import secrets
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Literal
+from urllib import error as urllib_error, request as urllib_request
 from uuid import UUID
 import json
 
-from fastapi import FastAPI, Depends, HTTPException, Header, Response
+from fastapi import FastAPI, Depends, HTTPException, Header, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -67,15 +70,26 @@ def extract_manager_token(
     authorization: str | None,
     x_aria_manager_key: str | None,
 ) -> str | None:
-    if authorization:
+    if isinstance(authorization, str) and authorization:
         parts = authorization.split(None, 1)
         if len(parts) == 2 and parts[0].lower() == "bearer":
             token = parts[1].strip()
             if token:
                 return token
-    if x_aria_manager_key and x_aria_manager_key.strip():
+    if isinstance(x_aria_manager_key, str) and x_aria_manager_key.strip():
         return x_aria_manager_key.strip()
     return None
+
+
+def is_manager_authenticated(
+    authorization: str | None,
+    x_aria_manager_key: str | None,
+) -> bool:
+    expected_key = os.getenv("MANAGER_API_KEY")
+    if not expected_key:
+        return False
+    provided = extract_manager_token(authorization, x_aria_manager_key)
+    return bool(provided and secrets.compare_digest(provided, expected_key))
 
 
 def verify_manager_access(
@@ -180,6 +194,58 @@ def verify_vapi_tool_secret(
 
 logger = logging.getLogger("aria.tools")
 
+_call_rate_limit_lock = threading.Lock()
+_call_rate_limit_buckets: dict[str, deque[float]] = defaultdict(deque)
+
+
+def get_client_ip(request: Request) -> str:
+    """Resolve client IP behind a reverse proxy without trusting spoofed leftmost hops."""
+    forwarded_for = request.headers.get("x-forwarded-for", "")
+    if forwarded_for:
+        parts = [part.strip() for part in forwarded_for.split(",") if part.strip()]
+        if parts:
+            try:
+                trusted_hops = max(1, int(os.getenv("TRUSTED_PROXY_COUNT", "1")))
+            except ValueError:
+                trusted_hops = 1
+            idx = max(0, len(parts) - trusted_hops)
+            return parts[idx]
+    real_ip = request.headers.get("x-real-ip", "").strip()
+    if real_ip:
+        return real_ip
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def enforce_call_rate_limit(request: Request) -> None:
+    """Enforce per-IP sliding-window rate limit on POST /calls."""
+    try:
+        max_requests = max(1, int(os.getenv("CALL_RATE_LIMIT_MAX", "10")))
+    except ValueError:
+        max_requests = 10
+    try:
+        window_seconds = max(1, int(os.getenv("CALL_RATE_LIMIT_WINDOW_SECONDS", "60")))
+    except ValueError:
+        window_seconds = 60
+
+    client_ip = get_client_ip(request)
+    now = time.monotonic()
+    cutoff = now - window_seconds
+
+    with _call_rate_limit_lock:
+        bucket = _call_rate_limit_buckets[client_ip]
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= max_requests:
+            retry_after = max(1, int(bucket[0] + window_seconds - now) + 1)
+            raise HTTPException(
+                status_code=429,
+                detail="Too many call creation requests. Please try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        bucket.append(now)
+
 # translating VAPI call ID to database call id
 
 CALL_ID_RETRY_DELAYS = (0.15, 0.25, 0.4)
@@ -203,7 +269,7 @@ def get_internal_call_context(
             time.sleep(delay)
         row = db.execute(
             text("""
-                SELECT call_id, order_id
+                SELECT call_id, order_id, customer_verified
                 FROM calls
                 WHERE vapi_call_id = :vapi_call_id
             """),
@@ -347,7 +413,58 @@ def build_aria_behavior_instructions(settings: ManagerSettingsPayload) -> str:
     return " ".join(parts)
 
 
-def serialize_manager_settings(row: dict) -> dict:
+def build_aria_system_prompt(settings: ManagerSettingsPayload) -> str:
+    return (
+        "You are Aria, the AI customer support assistant for Aura Skincare. "
+        "Be helpful, accurate, and concise for voice conversations. "
+        + build_aria_behavior_instructions(settings)
+    )
+
+
+def sync_vapi_assistant_settings(settings: ManagerSettingsPayload) -> bool:
+    """Push server-controlled system prompt, guardrails, and custom instructions to Vapi."""
+    vapi_api_key = (os.getenv("VAPI_API_KEY") or "").strip()
+    assistant_id = (os.getenv("VAPI_ASSISTANT_ID") or os.getenv("VITE_VAPI_ASSISTANT_ID") or "").strip()
+    if not vapi_api_key or not assistant_id:
+        logger.warning("Skipping Vapi assistant prompt sync: VAPI_API_KEY or VAPI_ASSISTANT_ID not configured")
+        return False
+
+    url = f"https://api.vapi.ai/assistant/{assistant_id}"
+    headers = {
+        "Authorization": f"Bearer {vapi_api_key}",
+        "Content-Type": "application/json",
+    }
+    try:
+        get_req = urllib_request.Request(url, headers=headers, method="GET")
+        with urllib_request.urlopen(get_req, timeout=5) as resp:
+            assistant_data = json.loads(resp.read().decode("utf-8"))
+
+        model_cfg = assistant_data.get("model") or {}
+        messages = list(model_cfg.get("messages") or [])
+        system_content = build_aria_system_prompt(settings)
+        updated_messages = []
+        replaced = False
+        for msg in messages:
+            if isinstance(msg, dict) and msg.get("role") == "system" and not replaced:
+                updated_messages.append({"role": "system", "content": system_content})
+                replaced = True
+            else:
+                updated_messages.append(msg)
+        if not replaced:
+            updated_messages.insert(0, {"role": "system", "content": system_content})
+
+        model_cfg["messages"] = updated_messages
+        patch_body = json.dumps({"model": model_cfg}).encode("utf-8")
+        patch_req = urllib_request.Request(url, data=patch_body, headers=headers, method="PATCH")
+        with urllib_request.urlopen(patch_req, timeout=5):
+            pass
+        return True
+    except (urllib_error.URLError, urllib_error.HTTPError, TimeoutError, ValueError) as exc:
+        logger.warning("Failed to sync Vapi assistant prompt (%s)", type(exc).__name__)
+        return False
+
+
+def serialize_manager_settings(row: dict, include_private: bool = True) -> dict:
     payload = ManagerSettingsPayload(
         speed=round(float(row["speed"]), 1),
         tone=row["tone"],
@@ -356,11 +473,15 @@ def serialize_manager_settings(row: dict) -> dict:
         reply_length=row["reply_length"],
         custom_instructions=row["custom_instructions"] or "",
     )
-    return {
+    data = {
         **payload.model_dump(),
         "updated_at": row.get("updated_at"),
-        "behavior_instructions": build_aria_behavior_instructions(payload),
     }
+    if include_private:
+        data["behavior_instructions"] = build_aria_behavior_instructions(payload)
+    else:
+        data["custom_instructions"] = ""
+    return data
 
 
 # Basic endpoints
@@ -431,7 +552,12 @@ def get_orders(
 
 
 @app.get("/manager-settings")
-def get_manager_settings(db: Session = Depends(get_db)):
+def get_manager_settings(
+    authorization: str | None = Header(default=None),
+    x_aria_manager_key: str | None = Header(default=None, alias="X-Aria-Manager-Key"),
+    db: Session = Depends(get_db),
+):
+    include_private = is_manager_authenticated(authorization, x_aria_manager_key)
     try:
         row = db.execute(
             text("""
@@ -442,9 +568,12 @@ def get_manager_settings(db: Session = Depends(get_db)):
         ).mappings().first()
 
         if not row:
-            return serialize_manager_settings(DEFAULT_MANAGER_SETTINGS.model_dump())
+            return serialize_manager_settings(
+                DEFAULT_MANAGER_SETTINGS.model_dump(),
+                include_private=include_private,
+            )
 
-        return serialize_manager_settings(dict(row))
+        return serialize_manager_settings(dict(row), include_private=include_private)
     except Exception:
         raise HTTPException(
             status_code=500,
@@ -489,7 +618,19 @@ def update_manager_settings(
             },
         ).mappings().one()
         db.commit()
-        return serialize_manager_settings(dict(row))
+        payload = ManagerSettingsPayload(
+            speed=round(float(row["speed"]), 1),
+            tone=row["tone"],
+            voice=row["voice"],
+            language=row["language"],
+            reply_length=row["reply_length"],
+            custom_instructions=row["custom_instructions"] or "",
+        )
+        vapi_synced = sync_vapi_assistant_settings(payload)
+        return {
+            **serialize_manager_settings(dict(row), include_private=True),
+            "vapi_synced": vapi_synced,
+        }
     except Exception:
         db.rollback()
         raise HTTPException(
@@ -525,7 +666,11 @@ def reset_manager_settings(
             DEFAULT_MANAGER_SETTINGS.model_dump(),
         ).mappings().one()
         db.commit()
-        return serialize_manager_settings(dict(row))
+        vapi_synced = sync_vapi_assistant_settings(DEFAULT_MANAGER_SETTINGS)
+        return {
+            **serialize_manager_settings(dict(row), include_private=True),
+            "vapi_synced": vapi_synced,
+        }
     except Exception:
         db.rollback()
         raise HTTPException(
@@ -630,8 +775,10 @@ def attach_vapi_call_id(
 @app.post("/calls", status_code=201)
 def start_call(
     request: StartCallRequest,
+    http_request: Request,
     db: Session = Depends(get_db),
 ):
+    enforce_call_rate_limit(http_request)
     try:
         call_token = secrets.token_urlsafe(32)
         session_token_hash = hash_call_token(call_token)
@@ -891,6 +1038,19 @@ def end_call(
     try:
         result = db.execute(
             text("""
+                WITH tool_state AS (
+                    SELECT
+                        BOOL_OR(
+                            tool_name = 'transfer_to_human'
+                            AND execution_status = 'SUCCESS'
+                        ) AS has_handoff,
+                        BOOL_OR(
+                            tool_name IN ('get_order_details', 'cancel_order')
+                            AND execution_status = 'SUCCESS'
+                        ) AS has_verified_tool
+                    FROM tool_executions
+                    WHERE call_id = :call_id
+                )
                 UPDATE calls
                 SET
                     ended_at = COALESCE(ended_at, NOW()),
@@ -902,24 +1062,22 @@ def end_call(
                         ELSE CAST(:customer_intent AS text)
                     END,
 
-                    order_id = COALESCE(:order_id, order_id),
-
                     customer_verified =
-                        customer_verified OR :customer_verified,
-
-                    resolution_status = CASE
-                        WHEN resolution_status = 'HANDED_OFF'
-                            THEN resolution_status
-                        WHEN :resolution_status = 'HANDED_OFF'
-                            THEN :resolution_status
-                        WHEN resolution_status = 'RESOLVED'
-                            AND :resolution_status = 'UNRESOLVED'
-                            THEN resolution_status
-                        ELSE :resolution_status
-                    END,
+                        customer_verified OR COALESCE(tool_state.has_verified_tool, FALSE),
 
                     handed_off_to_human =
-                        handed_off_to_human OR :handed_off_to_human,
+                        handed_off_to_human OR COALESCE(tool_state.has_handoff, FALSE),
+
+                    resolution_status = CASE
+                        WHEN handed_off_to_human
+                            OR resolution_status = 'HANDED_OFF'
+                            OR COALESCE(tool_state.has_handoff, FALSE)
+                            THEN 'HANDED_OFF'
+                        WHEN resolution_status = 'RESOLVED'
+                            OR COALESCE(tool_state.has_verified_tool, FALSE)
+                            THEN 'RESOLVED'
+                        ELSE 'UNRESOLVED'
+                    END,
 
                     language = COALESCE(:language, language),
 
@@ -930,18 +1088,14 @@ def end_call(
                     call_summary = COALESCE(
                         :call_summary, call_summary
                     )
+                FROM tool_state
+                WHERE calls.call_id = :call_id
 
-                WHERE call_id = :call_id
-
-                RETURNING call_id, ended_at
+                RETURNING calls.call_id, calls.ended_at
             """),
             {
                 "call_id": call_id,
                 "customer_intent": request.customer_intent,
-                "order_id": request.order_id,
-                "customer_verified": request.customer_verified,
-                "resolution_status": request.resolution_status,
-                "handed_off_to_human": request.handed_off_to_human,
                 "language": request.language,
                 "customer_sentiment": request.customer_sentiment,
                 "call_summary": request.call_summary,
@@ -1119,6 +1273,7 @@ def order_lookup(
             db=db,
             order_id=request.order_id,
             phone_last4=request.phone_last4,
+            call_id=str(internal_call_id),
         )
 
         outcome = "SUCCESS" if result["success"] else "REJECTED"
@@ -1225,6 +1380,7 @@ def order_cancellation(
             phone_last4=request.phone_last4,
             confirmed=request.confirmed,
             commit=False,
+            call_id=str(internal_call_id),
         )
 
         outcome = "SUCCESS" if result["success"] else "REJECTED"
@@ -1372,6 +1528,7 @@ def human_handoff(
             order_id=request.order_id,
             known_order_id=call_ctx["order_id"],
             call_verified_exists=True,
+            customer_verified=bool(call_ctx["customer_verified"]),
         )
         db_ms = (time.perf_counter() - t_db) * 1000.0
         outcome = "SUCCESS" if result.get("success") else "REJECTED"

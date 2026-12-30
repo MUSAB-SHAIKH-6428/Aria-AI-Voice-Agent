@@ -70,7 +70,8 @@ class ManagerSettingsTests(unittest.TestCase):
         result = get_manager_settings(db=db)
         self.assertEqual(result["voice"], "nova")
         self.assertEqual(result["speed"], 1.0)
-        self.assertIn("MANDATORY POLICY PRECEDENCE", result["behavior_instructions"])
+        self.assertEqual(result["custom_instructions"], "")
+        self.assertNotIn("behavior_instructions", result)
 
     def test_update_and_reset_manager_settings_persist_and_serialize(self):
         now = datetime.now(timezone.utc)

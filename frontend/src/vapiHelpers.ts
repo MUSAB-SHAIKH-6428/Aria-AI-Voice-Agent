@@ -61,10 +61,10 @@ export function areManagerSettingsEqual(a: ManagerSettings, b: ManagerSettings):
 export const SETTING_LIVE_SUPPORT: Record<keyof ManagerSettings, 'live' | 'partial-live' | 'next-call'> = {
   speed: 'next-call',
   voice: 'next-call',
-  tone: 'live',
-  reply_length: 'live',
-  custom_instructions: 'live',
-  language: 'partial-live',
+  tone: 'next-call',
+  reply_length: 'next-call',
+  custom_instructions: 'next-call',
+  language: 'next-call',
 }
 
 const TONE_GUIDANCE: Record<ToneOption, string> = {
@@ -273,7 +273,6 @@ export function buildAssistantOverrides(
   internalCallId: string,
   settings: ManagerSettings,
 ): VapiAssistantOverrides {
-  const behaviorInstructions = buildAriaBehaviorInstructions(settings)
   return {
     voice: {
       provider: 'openai',
@@ -290,12 +289,6 @@ export function buildAssistantOverrides(
     },
     variableValues: {
       internal_call_id: internalCallId,
-      preferred_tone: settings.tone,
-      preferred_language: settings.language,
-      preferred_reply_length: settings.reply_length,
-      speaking_speed: String(settings.speed),
-      custom_instructions: settings.custom_instructions.trim(),
-      behavior_instructions: behaviorInstructions,
     },
   }
 }

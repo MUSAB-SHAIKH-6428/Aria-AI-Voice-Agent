@@ -898,6 +898,17 @@ export default function App() {
     { id: 'dashboard', label: "Manager's Dashboard", icon: '◫' }, { id: 'console', label: 'Live Console', icon: '◉' }, { id: 'manager', label: 'Manager Control Panel', icon: '⚙' },
   ]
 
+  const grouped = live.reduce<((typeof live)[number] & { lastAt: (typeof live)[number]['timestamp'] })[]>((out, m) => {
+  const prev = out[out.length - 1]
+  const close = prev && new Date(m.timestamp).getTime() - new Date(prev.lastAt).getTime() < 8000
+  if (close && prev.speaker === m.speaker) {
+    out[out.length - 1] = { ...prev, text: `${prev.text} ${m.text}`, lastAt: m.timestamp,
+      firstAudioMs: prev.firstAudioMs ?? m.firstAudioMs, totalMs: prev.totalMs ?? m.totalMs }
+  } else out.push({ ...m, lastAt: m.timestamp })
+  return out
+}, [])
+
+
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand-lockup"><div className="brand-mark">A</div><div><div className="brand-name">aura</div><div className="brand-caption">SKINCARE</div></div></div>
@@ -945,8 +956,8 @@ export default function App() {
               <div className="voice-stage-meta"><span>● English</span><span>● Hindi</span><span>● Hinglish</span></div>
               {!active ? <button className="primary-button call-button" onClick={startCall} disabled={starting}>{starting ? 'Connecting…' : 'Start Call'}</button> : <button className="end-call-button" onClick={endCall}>End Call</button>}
               {startedAt && <span className="call-started-note">Started {startedAt.toLocaleTimeString()}</span>}</div>
-            <div className="transcript-header"><div><h3>Live transcript</h3><p>Conversation messages appear here as Aria and the customer speak.</p></div><span className="transcript-count">{live.length} messages</span></div>
-            <div className="transcript-feed">{live.length ? live.map(m => <div className={`transcript-message ${m.speaker.toLowerCase()}`} key={m.id}><div className="message-meta"><strong>{m.speaker === 'ARIA' ? 'Aria' : m.speaker === 'SYSTEM' ? 'System' : 'Customer'}</strong><span>{new Date(m.timestamp).toLocaleTimeString()}</span></div><p>{m.text}</p>{(m.firstAudioMs != null || m.totalMs != null) && <small>{m.firstAudioMs != null ? `First audio: ${m.firstAudioMs} ms` : ''}{m.firstAudioMs != null && m.totalMs != null ? ' · ' : ''}{m.totalMs != null ? `Response: ${m.totalMs} ms` : ''}</small>}</div>) : <Empty title="Waiting for conversation" text="Start a call to see the live transcript." />}</div>
+            <div className="transcript-header"><div><h3>Live transcript</h3><p>Conversation messages appear here as Aria and the customer speak.</p></div><span className="transcript-count">{grouped.length} messages</span></div>
+            <div className="transcript-feed">{grouped.length ? grouped.map(m => <div className={`transcript-message ${m.speaker.toLowerCase()}`} key={m.id}><div className="message-meta"><strong>{m.speaker === 'ARIA' ? 'Aria' : m.speaker === 'SYSTEM' ? 'System' : 'Customer'}</strong><span>{new Date(m.timestamp).toLocaleTimeString()}</span></div><p>{m.text}</p>{(m.firstAudioMs != null || m.totalMs != null) && <small>{m.firstAudioMs != null ? `First audio: ${m.firstAudioMs} ms` : ''}{m.firstAudioMs != null && m.totalMs != null ? ' · ' : ''}{m.totalMs != null ? `Response: ${m.totalMs} ms` : ''}</small>}</div>) : <Empty title="Waiting for conversation" text="Start a call to see the live transcript." />}</div>
           </div>
           <aside className="console-side"><div className="panel"><div className="panel-heading"><div><h3>Session details</h3><p>Current call information</p></div></div>
             <div className="detail-row"><span>Call status</span><strong>{status}</strong></div><div className="detail-row"><span>Call reference</span><strong>{activeVapiId ? `${activeVapiId.slice(0, 12)}…` : 'Not started'}</strong></div><div className="detail-row"><span>Database record</span><strong>{pendingFinalizeId ? 'Needs finalization' : activeCallId ? 'Created' : 'Pending'}</strong></div><div className="detail-row"><span>Unsaved transcripts</span><strong>{transcriptFailures}</strong></div><div className="detail-row"><span>Backend</span><strong>{backend}</strong></div></div>

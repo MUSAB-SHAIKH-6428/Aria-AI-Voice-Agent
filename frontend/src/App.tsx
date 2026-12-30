@@ -8,7 +8,9 @@ import {
   type ReplyLengthOption,
   SUPPORTED_VOICES,
   type ToneOption,
+  type VapiAssistantOverrides,
   type VoiceOption,
+  areManagerSettingsEqual,
   buildAssistantOverrides,
   buildLiveUpdateMessage,
   classifyVapiError,
@@ -19,7 +21,7 @@ import {
 
 type VapiSession = { id?: string; call?: { id?: string } } | null | undefined
 type VapiClient = {
-  start: (assistantId: string, assistantOverrides?: Record<string, unknown>) => Promise<VapiSession>
+  start: (assistantId: string, assistantOverrides?: VapiAssistantOverrides) => Promise<VapiSession>
   stop: () => Promise<void>
   send: (message: Record<string, unknown>) => void
   on: (event: string, listener: (payload?: unknown) => void) => void
@@ -239,18 +241,19 @@ export default function App() {
   const [managerToken, setManagerToken] = useState<string>(() => readStoredManagerToken())
   const [tokenInput, setTokenInput] = useState('')
   const [authRequired, setAuthRequired] = useState<boolean>(() => !readStoredManagerToken())
-  const [managerSettings, setManagerSettings] = useState<ManagerSettings>(() => {
+  const [savedSettings, setSavedSettings] = useState<ManagerSettings>(() => {
     try { return normalizeManagerSettings(JSON.parse(localStorage.getItem('aria-manager-settings') || 'null')) }
     catch { return { ...DEFAULT_MANAGER_SETTINGS } }
   })
+  const [managerSettings, setManagerSettings] = useState<ManagerSettings>(() => savedSettings)
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [settingsStatus, setSettingsStatus] = useState('')
-  const [previewingVoice, setPreviewingVoice] = useState<VoiceOption | null>(null)
 
   const vapi = useRef<VapiClient | null>(null)
   const internalId = useRef<string | null>(null)
   const callTokenRef = useRef<string | null>(null)
   const managerTokenRef = useRef<string>(managerToken)
+  const savedSettingsRef = useRef<ManagerSettings>(savedSettings)
   const vapiId = useRef<string | null>(null)
   const activeRef = useRef(false)
   const startingRef = useRef(false)
@@ -279,6 +282,10 @@ export default function App() {
     managerTokenRef.current = managerToken
   }, [managerToken])
 
+  useEffect(() => {
+    savedSettingsRef.current = savedSettings
+  }, [savedSettings])
+
   const refresh = useCallback(async (tokenOverride?: string) => {
     const token = tokenOverride ?? managerTokenRef.current
     setLoading(true)
@@ -295,6 +302,7 @@ export default function App() {
     try {
       const saved = await api<ManagerSettings>('/manager-settings')
       const normalized = normalizeManagerSettings(saved)
+      setSavedSettings(normalized)
       setManagerSettings(normalized)
       try { localStorage.setItem('aria-manager-settings', JSON.stringify(normalized)) } catch { /* ignore */ }
     } catch (e) {
@@ -556,6 +564,11 @@ export default function App() {
       setStatus('Listening')
       setStartedAt(prev => prev ?? new Date())
       if (!startupErrorRef.current && !lastStartErrorRef.current) setError('')
+      try {
+        client.send(buildLiveUpdateMessage(savedSettingsRef.current))
+      } catch (e) {
+        console.warn('Could not send initial Vapi behavior instructions on call-start', e)
+      }
     })
     client.on('call-end', () => {
       activeRef.current = false
@@ -730,17 +743,18 @@ export default function App() {
       firstSpeechAt.current = null
       metadata.current = emptyMetadata()
 
+      const activeSettings = savedSettingsRef.current
       const record = await api<{ call_id: string; call_token?: string }>('/calls', {
         method: 'POST',
         managerToken: managerTokenRef.current || undefined,
         body: JSON.stringify({
           vapi_call_id: null,
           voice_settings: {
-            speed: managerSettings.speed,
-            tone: managerSettings.tone,
-            voice: managerSettings.voice,
-            language: managerSettings.language,
-            reply_length: managerSettings.reply_length,
+            speed: activeSettings.speed,
+            tone: activeSettings.tone,
+            voice: activeSettings.voice,
+            language: activeSettings.language,
+            reply_length: activeSettings.reply_length,
           },
         }),
       })
@@ -748,20 +762,16 @@ export default function App() {
       callTokenRef.current = record.call_token ?? null
       setActiveCallId(record.call_id)
 
-      let session = await vapi.current.start(
+      const session = await vapi.current.start(
         ASSISTANT_ID,
-        buildAssistantOverrides(record.call_id, managerSettings),
+        buildAssistantOverrides(record.call_id, activeSettings),
       )
-      if (!session && lastStartErrorTypeRef.current === 'start-method-error') {
-        console.warn('[Vapi] Retrying start without assistantOverrides after start-method-error')
-        lastStartErrorRef.current = null
-        lastStartErrorTypeRef.current = null
-        setError('')
-        session = await vapi.current.start(ASSISTANT_ID)
-      }
       const id = session?.id || session?.call?.id
       if (!id) {
-        throw new Error(lastStartErrorRef.current || 'Vapi started but did not return a call ID.')
+        throw new Error(
+          lastStartErrorRef.current ||
+            'Vapi failed to start the call with assistant overrides.',
+        )
       }
       vapiId.current = id
       setActiveVapiId(id)
@@ -842,6 +852,7 @@ export default function App() {
         body: JSON.stringify(managerSettings),
       })
       const normalized = normalizeManagerSettings(saved)
+      setSavedSettings(normalized)
       setManagerSettings(normalized)
       try { localStorage.setItem('aria-manager-settings', JSON.stringify(normalized)) } catch { /* ignore */ }
       const appliedLive = applyLiveUpdateIfActive(normalized)
@@ -871,6 +882,7 @@ export default function App() {
         managerToken: managerTokenRef.current,
       })
       const normalized = normalizeManagerSettings(reset)
+      setSavedSettings(normalized)
       setManagerSettings(normalized)
       try { localStorage.setItem('aria-manager-settings', JSON.stringify(normalized)) } catch { /* ignore */ }
       const appliedLive = applyLiveUpdateIfActive(normalized)
@@ -886,29 +898,12 @@ export default function App() {
     }
   }
 
-  const previewVoice = (voiceId: VoiceOption) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      setError('Browser speech preview is not supported in this browser.')
-      return
-    }
-    window.speechSynthesis.cancel()
-    if (previewingVoice === voiceId) {
-      setPreviewingVoice(null)
-      return
-    }
-    const spec = SUPPORTED_VOICES.find(v => v.id === voiceId) ?? SUPPORTED_VOICES[0]
-    const utterance = new SpeechSynthesisUtterance(spec.sampleText)
-    utterance.rate = managerSettings.speed
-    utterance.pitch = spec.pitchHint
-    utterance.lang = managerSettings.language === 'Hindi' ? 'hi-IN' : 'en-IN'
-    utterance.onend = () => setPreviewingVoice(null)
-    utterance.onerror = () => setPreviewingVoice(null)
-    setPreviewingVoice(voiceId)
-    window.speechSynthesis.speak(utterance)
+  const updateManagerSetting = <K extends keyof ManagerSettings>(key: K, value: ManagerSettings[K]) => {
+    setSettingsStatus('')
+    setManagerSettings(current => ({ ...current, [key]: value }))
   }
 
-  const updateManagerSetting = <K extends keyof ManagerSettings>(key: K, value: ManagerSettings[K]) =>
-    setManagerSettings(current => ({ ...current, [key]: value }))
+  const hasUnsavedChanges = !areManagerSettingsEqual(managerSettings, savedSettings)
 
   const resolved = calls.filter(c => c.resolution_status === 'RESOLVED').length
   const followups = calls.filter(c => c.resolution_status !== 'RESOLVED' || c.handed_off_to_human).length
@@ -976,13 +971,13 @@ export default function App() {
             <div className="call-summary-grid">
               <label className="detail-tile"><span>Speaking speed · {Number(managerSettings.speed).toFixed(1)}×</span><input type="range" min="0.7" max="1.3" step="0.1" value={managerSettings.speed} onChange={e => updateManagerSetting('speed', Number(e.target.value))} /><small>Applies from next call (OpenAI TTS speed)</small></label>
               <label className="detail-tile"><span>Tone</span><select value={managerSettings.tone} onChange={e => updateManagerSetting('tone', e.target.value as ToneOption)}><option value="Friendly">Friendly</option><option value="Formal">Formal</option><option value="Empathetic">Empathetic</option></select><small>Applies mid-call &amp; next call</small></label>
-              <div className="detail-tile"><span>Voice (OpenAI via Vapi)</span><select value={managerSettings.voice} onChange={e => updateManagerSetting('voice', e.target.value as VoiceOption)}>{SUPPORTED_VOICES.map(v => <option key={v.id} value={v.id}>{v.label}</option>)}</select><div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '6px' }}>{SUPPORTED_VOICES.map(v => <button key={v.id} type="button" className="secondary-button" onClick={() => previewVoice(v.id)}>{previewingVoice === v.id ? `Stop ${v.id}` : `Preview ${v.id}`}</button>)}</div><small>Applies from next call · Preview uses browser TTS at selected speed</small></div>
+              <div className="detail-tile"><span>Voice (OpenAI via Vapi)</span><select value={managerSettings.voice} onChange={e => updateManagerSetting('voice', e.target.value as VoiceOption)}>{SUPPORTED_VOICES.map(v => <option key={v.id} value={v.id}>{v.label}</option>)}</select><small>Applies from next call · OpenAI voices are synthesized by Vapi during calls (no offline browser preview)</small></div>
               <label className="detail-tile"><span>Language</span><select value={managerSettings.language} onChange={e => updateManagerSetting('language', e.target.value as LanguageOption)}><option value="Auto-detect">Auto-detect</option><option value="English">English</option><option value="Hindi">Hindi</option><option value="Hinglish">Hinglish</option></select><small>Response style mid-call; STT language from next call</small></label>
               <label className="detail-tile"><span>Reply length</span><select value={managerSettings.reply_length} onChange={e => updateManagerSetting('reply_length', e.target.value as ReplyLengthOption)}><option value="Short">Short</option><option value="Detailed">Detailed</option></select><small>Applies mid-call &amp; next call</small></label>
             </div>
             <div className="panel-heading"><div><h3>Custom instructions</h3><p>Applies mid-call &amp; next call. Example: Tell customers about this week's offer, 10% off orders above ₹999.</p></div></div>
             <textarea className="manager-instructions" rows={4} value={managerSettings.custom_instructions} onChange={e => updateManagerSetting('custom_instructions', e.target.value)} placeholder="Add manager instructions for Aria…" />
-            <div className="panel-heading"><p className="muted">Mandatory policy precedence: Aura Skincare business policies, verification, cancellation, safety, and handoff rules always override custom instructions.</p><div><button className="secondary-button" onClick={() => void resetManagerSettings()} disabled={settingsSaving}>Reset defaults</button> <button className="primary-button" onClick={() => void saveManagerSettings()} disabled={settingsSaving}>{settingsSaving ? 'Saving…' : 'Save manager settings'}</button></div></div>{settingsStatus && <p className="success-note">{settingsStatus}</p>}
+            <div className="panel-heading"><p className="muted">Mandatory policy precedence: Aura Skincare business policies, verification, cancellation, safety, and handoff rules always override custom instructions.{hasUnsavedChanges ? ' Unsaved changes will not apply to calls until you click Save.' : ''}</p><div><button className="secondary-button" onClick={() => void resetManagerSettings()} disabled={settingsSaving}>Reset defaults</button> <button className="primary-button" onClick={() => void saveManagerSettings()} disabled={settingsSaving}>{settingsSaving ? 'Saving…' : 'Save manager settings'}</button></div></div>{settingsStatus && <p className="success-note">{settingsStatus}</p>}
           </section>
           <section className="panel"><div className="panel-heading"><div><h3>Brand policies and guardrails</h3><p>These rules are fixed and cannot be overridden by custom instructions.</p></div></div><div className="call-summary-grid">
             <Tile label="Shipping" value="Free over ₹499; otherwise ₹50. Delivery 3–5 business days." /><Tile label="Returns" value="Within 7 days; unopened, unused and original packaging." /><Tile label="Damaged items" value="Report within 48 hours with photos for replacement." /><Tile label="Cancellation" value="Processing only. Shipped / Out for Delivery cannot be cancelled." /><Tile label="COD" value="Maximum ₹2,500; cash or UPI at the door." /><Tile label="Skin and health" value="No medical advice. Recommend consulting a doctor." />

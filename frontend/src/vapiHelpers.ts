@@ -1,3 +1,7 @@
+import type Vapi from '@vapi-ai/web'
+
+export type VapiAssistantOverrides = NonNullable<Parameters<Vapi['start']>[1]>
+
 export type ToneOption = 'Friendly' | 'Formal' | 'Empathetic'
 export type VoiceOption = 'nova' | 'shimmer' | 'alloy'
 export type LanguageOption = 'Auto-detect' | 'English' | 'Hindi' | 'Hinglish'
@@ -25,31 +29,34 @@ export const SUPPORTED_VOICES: {
   id: VoiceOption
   label: string
   provider: 'openai'
-  pitchHint: number
-  sampleText: string
 }[] = [
   {
     id: 'nova',
     label: 'Nova (Warm & Clear)',
     provider: 'openai',
-    pitchHint: 1.05,
-    sampleText: "Hi! I'm Aria from Aura Skincare. How can I help with your order today?",
   },
   {
     id: 'shimmer',
     label: 'Shimmer (Soft & Empathetic)',
     provider: 'openai',
-    pitchHint: 1.12,
-    sampleText: "Hello! I'm Aria from Aura Skincare. I'd be happy to look into that for you.",
   },
   {
     id: 'alloy',
     label: 'Alloy (Balanced & Formal)',
     provider: 'openai',
-    pitchHint: 0.96,
-    sampleText: 'Good day. This is Aria from Aura Skincare support. Please share your order ID.',
   },
 ]
+
+export function areManagerSettingsEqual(a: ManagerSettings, b: ManagerSettings): boolean {
+  return (
+    a.speed === b.speed &&
+    a.tone === b.tone &&
+    a.voice === b.voice &&
+    a.language === b.language &&
+    a.reply_length === b.reply_length &&
+    a.custom_instructions === b.custom_instructions
+  )
+}
 
 export const SETTING_LIVE_SUPPORT: Record<keyof ManagerSettings, 'live' | 'partial-live' | 'next-call'> = {
   speed: 'next-call',
@@ -206,7 +213,11 @@ export function extractVapiErrorMessage(e: unknown): string {
         if (nested.name === 'NotAllowedError' || /permission|notallowed/i.test(rawMsg)) {
           return `Microphone permission denied (${rawMsg}). Allow microphone access in browser settings and retry.`
         }
-        return rawMsg
+        const statusPrefix =
+          typeof nested.statusCode === 'number'
+            ? `Vapi HTTP ${nested.statusCode}${typeof err.stage === 'string' && err.stage ? ` (${err.stage})` : ''}: `
+            : ''
+        return `${statusPrefix}${rawMsg}`
       }
       const diag = [
         typeof err.stage === 'string' && err.stage ? `stage=${err.stage}` : '',
@@ -258,17 +269,20 @@ export function mapTranscriptSpeaker(role: unknown): 'CUSTOMER' | 'ARIA' | 'SYST
   return null
 }
 
-export function buildAssistantOverrides(internalCallId: string, settings: ManagerSettings) {
+export function buildAssistantOverrides(
+  internalCallId: string,
+  settings: ManagerSettings,
+): VapiAssistantOverrides {
   const behaviorInstructions = buildAriaBehaviorInstructions(settings)
   return {
     voice: {
-      provider: 'openai' as const,
+      provider: 'openai',
       voiceId: settings.voice,
       speed: settings.speed,
     },
     transcriber: {
-      provider: 'deepgram' as const,
-      model: 'nova-2' as const,
+      provider: 'deepgram',
+      model: 'nova-2',
       language: mapLanguageToDeepgram(settings.language),
     },
     metadata: {

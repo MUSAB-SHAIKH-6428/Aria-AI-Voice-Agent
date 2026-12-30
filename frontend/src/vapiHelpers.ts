@@ -61,10 +61,10 @@ export function areManagerSettingsEqual(a: ManagerSettings, b: ManagerSettings):
 export const SETTING_LIVE_SUPPORT: Record<keyof ManagerSettings, 'live' | 'partial-live' | 'next-call'> = {
   speed: 'next-call',
   voice: 'next-call',
-  tone: 'live',
-  reply_length: 'live',
-  custom_instructions: 'live',
-  language: 'partial-live',
+  tone: 'next-call',
+  reply_length: 'next-call',
+  custom_instructions: 'next-call',
+  language: 'next-call',
 }
 
 const TONE_GUIDANCE: Record<ToneOption, string> = {

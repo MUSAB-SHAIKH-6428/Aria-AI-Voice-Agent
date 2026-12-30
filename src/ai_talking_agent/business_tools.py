@@ -4,12 +4,91 @@ import json
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+MAX_FAILED_VERIFICATION_ATTEMPTS = 3
+LOCKOUT_MINUTES = 15
+VERIFICATION_FAILURE_MESSAGE = (
+    "I could not verify that order with the details provided. "
+    "Please check the order ID and last four digits of your phone number and try again."
+)
+VERIFICATION_LOCKOUT_MESSAGE = (
+    "Too many failed verification attempts. Please wait 15 minutes before trying again "
+    "or ask to have a human support request logged."
+)
+
+
+def acquire_verification_locks(
+    db: Session,
+    call_id: str | None,
+    order_id: str | None,
+) -> None:
+    """Acquire deterministic transaction-scoped Postgres advisory locks for atomic lockout."""
+    bind = getattr(db, "bind", None)
+    dialect_name = getattr(getattr(bind, "dialect", None), "name", None)
+    if dialect_name != "postgresql":
+        return
+
+    lock_keys: list[str] = []
+    if call_id:
+        lock_keys.append(f"verify_call:{call_id}")
+    if order_id:
+        lock_keys.append(f"verify_order:{order_id}")
+
+    for key in sorted(lock_keys):
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+            {"lock_key": key},
+        )
+
+
+def is_verification_locked(
+    db: Session,
+    call_id: str | None,
+    order_id: str | None,
+) -> bool:
+    """Return True if call_id or order_id has reached the failed-verification threshold."""
+    normalized_order_id = order_id.strip().upper() if order_id else ""
+    acquire_verification_locks(db, call_id, normalized_order_id or None)
+
+    if call_id:
+        call_failures = db.execute(
+            text("""
+                SELECT COUNT(*)
+                FROM tool_executions
+                WHERE call_id = :call_id
+                  AND tool_name IN ('get_order_details', 'cancel_order')
+                  AND COALESCE(result->>'verification_failed', 'false') = 'true'
+                  AND executed_at >= NOW() - INTERVAL '15 minutes'
+            """),
+            {"call_id": call_id},
+        ).scalar() or 0
+        if call_failures >= MAX_FAILED_VERIFICATION_ATTEMPTS:
+            return True
+
+    if normalized_order_id:
+        order_failures = db.execute(
+            text("""
+                SELECT COUNT(*)
+                FROM tool_executions
+                WHERE UPPER(TRIM(COALESCE(arguments->>'order_id', ''))) = :order_id
+                  AND tool_name IN ('get_order_details', 'cancel_order')
+                  AND COALESCE(result->>'verification_failed', 'false') = 'true'
+                  AND executed_at >= NOW() - INTERVAL '15 minutes'
+            """),
+            {"order_id": normalized_order_id},
+        ).scalar() or 0
+        if order_failures >= MAX_FAILED_VERIFICATION_ATTEMPTS:
+            return True
+
+    return False
+
+
 # Checks the order ID first, then verifies the phone digits.
 # It only returns customer/order information after both match
 def get_order_details(
     db: Session,
     order_id: str,
     phone_last4: str,
+    call_id: str | None = None,
 ) -> dict:
     """
     Retrieve order details only after verifying
@@ -31,6 +110,14 @@ def get_order_details(
             "success": False,
             "message": "Please provide the last four digits of your registered phone number.",
             "verified": False,
+        }
+
+    if is_verification_locked(db, call_id, order_id):
+        return {
+            "success": False,
+            "verified": False,
+            "locked": True,
+            "message": VERIFICATION_LOCKOUT_MESSAGE,
         }
 
     query = text("""
@@ -55,19 +142,13 @@ def get_order_details(
         {"order_id": order_id},
     ).mappings().first()
 
-    if not order:
+    # Return identical message for unknown order and mismatched phone digits.
+    if not order or order["phone_last4"] != phone_last4:
         return {
             "success": False,
-            "message": "I could not find that order. Please check the order ID and try again.",
             "verified": False,
-        }
-
-    # Do not reveal any order information before this check.
-    if order["phone_last4"] != phone_last4:
-        return {
-            "success": False,
-            "message": "Those phone digits do not match our records. Please check and try again.",
-            "verified": False,
+            "verification_failed": True,
+            "message": VERIFICATION_FAILURE_MESSAGE,
         }
 
     return {
@@ -100,6 +181,7 @@ def cancel_order(
     phone_last4: str,
     confirmed: bool,
     commit: bool = True,
+    call_id: str | None = None,
 ) -> dict:
     """
     Cancel an order only when:
@@ -131,6 +213,14 @@ def cancel_order(
             "message": "Cancellation has not been confirmed. Please ask the customer for a clear yes.",
         }
 
+    if is_verification_locked(db, call_id, order_id):
+        return {
+            "success": False,
+            "verified": False,
+            "locked": True,
+            "message": VERIFICATION_LOCKOUT_MESSAGE,
+        }
+
     try:
         # Lock the order row so two simultaneous cancellation
         # requests cannot both act on the same order.
@@ -149,22 +239,15 @@ def cancel_order(
             {"order_id": order_id},
         ).mappings().first()
 
-        if not order:
-            if commit:
-                db.rollback()
-            return {
-                "success": False,
-                "message": "I could not find that order. Please check the order ID.",
-            }
-
-        # Verify identity before revealing or changing order information.
-        if order["phone_last4"] != phone_last4:
+        # Return identical message for unknown order and mismatched phone digits.
+        if not order or order["phone_last4"] != phone_last4:
             if commit:
                 db.rollback()
             return {
                 "success": False,
                 "verified": False,
-                "message": "Those phone digits do not match our records.",
+                "verification_failed": True,
+                "message": VERIFICATION_FAILURE_MESSAGE,
             }
 
         if order["status"] != "Processing":
@@ -221,6 +304,7 @@ def transfer_to_human(
     order_id: str | None = None,
     known_order_id: str | None = None,
     call_verified_exists: bool = False,
+    customer_verified: bool = False,
 ) -> dict:
     """
     Simulate a human handoff and save the context
@@ -237,10 +321,11 @@ def transfer_to_human(
 
     if call_verified_exists:
         existing_order_id = known_order_id
+        is_verified = customer_verified
     else:
         call = db.execute(
             text("""
-                SELECT call_id, order_id
+                SELECT call_id, order_id, customer_verified
                 FROM calls
                 WHERE call_id = :call_id
             """),
@@ -253,6 +338,7 @@ def transfer_to_human(
                 "message": "Call record not found.",
             }
         existing_order_id = call["order_id"]
+        is_verified = bool(call["customer_verified"])
 
     def reject_handoff(message: str, audit_order_id: str | None) -> dict:
         result = {
@@ -304,18 +390,8 @@ def transfer_to_human(
             cleaned_order_id or existing_order_id,
         )
 
-    if cleaned_order_id is not None:
-        order_exists = db.execute(
-            text("SELECT 1 FROM orders WHERE order_id = :order_id"),
-            {"order_id": cleaned_order_id},
-        ).scalar()
-        if not order_exists:
-            return reject_handoff(
-                "I could not find that order. Please check the order ID.",
-                cleaned_order_id,
-            )
-
-    final_order_id = cleaned_order_id or existing_order_id
+    # Never probe or attach unverified order_id values during handoff.
+    final_order_id = existing_order_id if is_verified else None
 
     try:
         db.execute(
@@ -375,7 +451,10 @@ def transfer_to_human(
             "order_id": final_order_id,
             "reason": reason,
             "summary": summary,
-            "message": "The customer is being connected to a human support representative.",
+            "message": (
+                "A human support handoff request has been logged with your conversation summary. "
+                "A support representative will follow up with you."
+            ),
         }
 
     except Exception:

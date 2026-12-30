@@ -12,7 +12,6 @@ import {
   type VoiceOption,
   areManagerSettingsEqual,
   buildAssistantOverrides,
-  buildLiveUpdateMessage,
   classifyVapiError,
   extractVapiErrorMessage,
   mapTranscriptSpeaker,
@@ -300,7 +299,9 @@ export default function App() {
     }
 
     try {
-      const saved = await api<ManagerSettings>('/manager-settings')
+      const saved = await api<ManagerSettings>('/manager-settings', {
+        managerToken: token || undefined,
+      })
       const normalized = normalizeManagerSettings(saved)
       setSavedSettings(normalized)
       setManagerSettings(normalized)
@@ -564,11 +565,6 @@ export default function App() {
       setStatus('Listening')
       setStartedAt(prev => prev ?? new Date())
       if (!startupErrorRef.current && !lastStartErrorRef.current) setError('')
-      try {
-        client.send(buildLiveUpdateMessage(savedSettingsRef.current))
-      } catch (e) {
-        console.warn('Could not send initial Vapi behavior instructions on call-start', e)
-      }
     })
     client.on('call-end', () => {
       activeRef.current = false
@@ -826,17 +822,6 @@ export default function App() {
     finally { setSelectedLoading(false) }
   }
 
-  const applyLiveUpdateIfActive = (next: ManagerSettings): boolean => {
-    if (!activeRef.current || callEndedRef.current || !vapi.current) return false
-    try {
-      vapi.current.send(buildLiveUpdateMessage(next))
-      return true
-    } catch (e) {
-      console.warn('Could not send live Vapi settings update', e)
-      return false
-    }
-  }
-
   const saveManagerSettings = async () => {
     if (!managerTokenRef.current) {
       setAuthRequired(true)
@@ -846,7 +831,7 @@ export default function App() {
     setSettingsSaving(true)
     setSettingsStatus('')
     try {
-      const saved = await api<ManagerSettings>('/manager-settings', {
+      const saved = await api<ManagerSettings & { vapi_synced?: boolean; vapi_sync_error?: string | null }>('/manager-settings', {
         method: 'PUT',
         managerToken: managerTokenRef.current,
         body: JSON.stringify(managerSettings),
@@ -855,12 +840,13 @@ export default function App() {
       setSavedSettings(normalized)
       setManagerSettings(normalized)
       try { localStorage.setItem('aria-manager-settings', JSON.stringify(normalized)) } catch { /* ignore */ }
-      const appliedLive = applyLiveUpdateIfActive(normalized)
-      setSettingsStatus(
-        appliedLive
-          ? 'Saved to backend and applied mid-call (tone, reply length, instructions). Speed, voice, and STT language apply from the next call.'
-          : 'Settings saved to backend. Speed, voice, tone, language, reply length, and custom instructions will apply on the next call.',
-      )
+      if (saved.vapi_synced) {
+        setSettingsStatus('Settings saved to backend and synced to Vapi assistant for the next call.')
+      } else {
+        const syncMsg = saved.vapi_sync_error || 'Server-side Vapi assistant sync failed or was skipped.'
+        setError(`Settings saved to database, but Vapi sync did not complete: ${syncMsg}`)
+        setSettingsStatus('Settings saved to database only (Vapi assistant not synced).')
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not save manager settings.')
     } finally {
@@ -877,7 +863,7 @@ export default function App() {
     setSettingsSaving(true)
     setSettingsStatus('')
     try {
-      const reset = await api<ManagerSettings>('/manager-settings/reset', {
+      const reset = await api<ManagerSettings & { vapi_synced?: boolean; vapi_sync_error?: string | null }>('/manager-settings/reset', {
         method: 'POST',
         managerToken: managerTokenRef.current,
       })
@@ -885,12 +871,13 @@ export default function App() {
       setSavedSettings(normalized)
       setManagerSettings(normalized)
       try { localStorage.setItem('aria-manager-settings', JSON.stringify(normalized)) } catch { /* ignore */ }
-      const appliedLive = applyLiveUpdateIfActive(normalized)
-      setSettingsStatus(
-        appliedLive
-          ? 'Reset to defaults in backend and updated active call guidance.'
-          : 'Settings reset to defaults in backend.',
-      )
+      if (reset.vapi_synced) {
+        setSettingsStatus('Reset to defaults in backend and synced to Vapi assistant for the next call.')
+      } else {
+        const syncMsg = reset.vapi_sync_error || 'Server-side Vapi assistant sync failed or was skipped.'
+        setError(`Settings reset in database, but Vapi sync did not complete: ${syncMsg}`)
+        setSettingsStatus('Settings reset in database only (Vapi assistant not synced).')
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not reset manager settings.')
     } finally {
@@ -967,15 +954,15 @@ export default function App() {
         </section>}
 
         {tab === 'manager' && <>
-          <section className="panel"><div className="panel-heading"><div><p className="section-kicker">AGENT CONFIGURATION</p><h3>Aria voice and response controls</h3><p>Settings persist in PostgreSQL and load automatically after refresh. Tone, reply length, and custom instructions can update mid-call; speed, voice, and STT language apply from the next call.</p></div><span className="language-tag">Manager only</span></div>
+          <section className="panel"><div className="panel-heading"><div><p className="section-kicker">AGENT CONFIGURATION</p><h3>Aria voice and response controls</h3><p>Settings persist in PostgreSQL and load automatically after refresh. System prompt, guardrails, and custom instructions sync server-side to Vapi on Save/Reset and apply from the next call.</p></div><span className="language-tag">Manager only</span></div>
             <div className="call-summary-grid">
               <label className="detail-tile"><span>Speaking speed · {Number(managerSettings.speed).toFixed(1)}×</span><input type="range" min="0.7" max="1.3" step="0.1" value={managerSettings.speed} onChange={e => updateManagerSetting('speed', Number(e.target.value))} /><small>Applies from next call (OpenAI TTS speed)</small></label>
-              <label className="detail-tile"><span>Tone</span><select value={managerSettings.tone} onChange={e => updateManagerSetting('tone', e.target.value as ToneOption)}><option value="Friendly">Friendly</option><option value="Formal">Formal</option><option value="Empathetic">Empathetic</option></select><small>Applies mid-call &amp; next call</small></label>
+              <label className="detail-tile"><span>Tone</span><select value={managerSettings.tone} onChange={e => updateManagerSetting('tone', e.target.value as ToneOption)}><option value="Friendly">Friendly</option><option value="Formal">Formal</option><option value="Empathetic">Empathetic</option></select><small>Synced server-side · applies from next call</small></label>
               <div className="detail-tile"><span>Voice (OpenAI via Vapi)</span><select value={managerSettings.voice} onChange={e => updateManagerSetting('voice', e.target.value as VoiceOption)}>{SUPPORTED_VOICES.map(v => <option key={v.id} value={v.id}>{v.label}</option>)}</select><small>Applies from next call · OpenAI voices are synthesized by Vapi during calls (no offline browser preview)</small></div>
-              <label className="detail-tile"><span>Language</span><select value={managerSettings.language} onChange={e => updateManagerSetting('language', e.target.value as LanguageOption)}><option value="Auto-detect">Auto-detect</option><option value="English">English</option><option value="Hindi">Hindi</option><option value="Hinglish">Hinglish</option></select><small>Response style mid-call; STT language from next call</small></label>
-              <label className="detail-tile"><span>Reply length</span><select value={managerSettings.reply_length} onChange={e => updateManagerSetting('reply_length', e.target.value as ReplyLengthOption)}><option value="Short">Short</option><option value="Detailed">Detailed</option></select><small>Applies mid-call &amp; next call</small></label>
+              <label className="detail-tile"><span>Language</span><select value={managerSettings.language} onChange={e => updateManagerSetting('language', e.target.value as LanguageOption)}><option value="Auto-detect">Auto-detect</option><option value="English">English</option><option value="Hindi">Hindi</option><option value="Hinglish">Hinglish</option></select><small>Synced server-side · applies from next call</small></label>
+              <label className="detail-tile"><span>Reply length</span><select value={managerSettings.reply_length} onChange={e => updateManagerSetting('reply_length', e.target.value as ReplyLengthOption)}><option value="Short">Short</option><option value="Detailed">Detailed</option></select><small>Synced server-side · applies from next call</small></label>
             </div>
-            <div className="panel-heading"><div><h3>Custom instructions</h3><p>Applies mid-call &amp; next call. Example: Tell customers about this week's offer, 10% off orders above ₹999.</p></div></div>
+            <div className="panel-heading"><div><h3>Custom instructions</h3><p>Synced server-side to Vapi on Save · applies from next call. Example: Tell customers about this week's offer, 10% off orders above ₹999.</p></div></div>
             <textarea className="manager-instructions" rows={4} value={managerSettings.custom_instructions} onChange={e => updateManagerSetting('custom_instructions', e.target.value)} placeholder="Add manager instructions for Aria…" />
             <div className="panel-heading"><p className="muted">Mandatory policy precedence: Aura Skincare business policies, verification, cancellation, safety, and handoff rules always override custom instructions.{hasUnsavedChanges ? ' Unsaved changes will not apply to calls until you click Save.' : ''}</p><div><button className="secondary-button" onClick={() => void resetManagerSettings()} disabled={settingsSaving}>Reset defaults</button> <button className="primary-button" onClick={() => void saveManagerSettings()} disabled={settingsSaving}>{settingsSaving ? 'Saving…' : 'Save manager settings'}</button></div></div>{settingsStatus && <p className="success-note">{settingsStatus}</p>}
           </section>

@@ -435,6 +435,7 @@ def sync_vapi_assistant_settings(settings: ManagerSettingsPayload) -> tuple[bool
     headers = {
         "Authorization": f"Bearer {vapi_api_key}",
         "Content-Type": "application/json",
+        "User-Agent": "aria-backend/1.0",
     }
     try:
         get_req = urllib_request.Request(url, headers=headers, method="GET")

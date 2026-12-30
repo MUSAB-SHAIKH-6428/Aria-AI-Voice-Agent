@@ -831,7 +831,7 @@ export default function App() {
     setSettingsSaving(true)
     setSettingsStatus('')
     try {
-      const saved = await api<ManagerSettings & { vapi_synced?: boolean }>('/manager-settings', {
+      const saved = await api<ManagerSettings & { vapi_synced?: boolean; vapi_sync_error?: string | null }>('/manager-settings', {
         method: 'PUT',
         managerToken: managerTokenRef.current,
         body: JSON.stringify(managerSettings),
@@ -840,11 +840,13 @@ export default function App() {
       setSavedSettings(normalized)
       setManagerSettings(normalized)
       try { localStorage.setItem('aria-manager-settings', JSON.stringify(normalized)) } catch { /* ignore */ }
-      setSettingsStatus(
-        saved.vapi_synced
-          ? 'Settings saved to backend and synced to Vapi assistant for the next call.'
-          : 'Settings saved to backend. Server-side Vapi assistant sync was skipped or unavailable; check backend VAPI_API_KEY configuration.',
-      )
+      if (saved.vapi_synced) {
+        setSettingsStatus('Settings saved to backend and synced to Vapi assistant for the next call.')
+      } else {
+        const syncMsg = saved.vapi_sync_error || 'Server-side Vapi assistant sync failed or was skipped.'
+        setError(`Settings saved to database, but Vapi sync did not complete: ${syncMsg}`)
+        setSettingsStatus('Settings saved to database only (Vapi assistant not synced).')
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not save manager settings.')
     } finally {
@@ -861,7 +863,7 @@ export default function App() {
     setSettingsSaving(true)
     setSettingsStatus('')
     try {
-      const reset = await api<ManagerSettings & { vapi_synced?: boolean }>('/manager-settings/reset', {
+      const reset = await api<ManagerSettings & { vapi_synced?: boolean; vapi_sync_error?: string | null }>('/manager-settings/reset', {
         method: 'POST',
         managerToken: managerTokenRef.current,
       })
@@ -869,11 +871,13 @@ export default function App() {
       setSavedSettings(normalized)
       setManagerSettings(normalized)
       try { localStorage.setItem('aria-manager-settings', JSON.stringify(normalized)) } catch { /* ignore */ }
-      setSettingsStatus(
-        reset.vapi_synced
-          ? 'Reset to defaults in backend and synced to Vapi assistant for the next call.'
-          : 'Settings reset to defaults in backend. Server-side Vapi assistant sync was skipped or unavailable.',
-      )
+      if (reset.vapi_synced) {
+        setSettingsStatus('Reset to defaults in backend and synced to Vapi assistant for the next call.')
+      } else {
+        const syncMsg = reset.vapi_sync_error || 'Server-side Vapi assistant sync failed or was skipped.'
+        setError(`Settings reset in database, but Vapi sync did not complete: ${syncMsg}`)
+        setSettingsStatus('Settings reset in database only (Vapi assistant not synced).')
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not reset manager settings.')
     } finally {

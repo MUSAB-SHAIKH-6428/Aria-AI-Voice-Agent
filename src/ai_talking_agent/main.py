@@ -421,13 +421,14 @@ def build_aria_system_prompt(settings: ManagerSettingsPayload) -> str:
     )
 
 
-def sync_vapi_assistant_settings(settings: ManagerSettingsPayload) -> bool:
+def sync_vapi_assistant_settings(settings: ManagerSettingsPayload) -> tuple[bool, str | None]:
     """Push server-controlled system prompt, guardrails, and custom instructions to Vapi."""
     vapi_api_key = (os.getenv("VAPI_API_KEY") or "").strip()
     assistant_id = (os.getenv("VAPI_ASSISTANT_ID") or os.getenv("VITE_VAPI_ASSISTANT_ID") or "").strip()
     if not vapi_api_key or not assistant_id:
-        logger.warning("Skipping Vapi assistant prompt sync: VAPI_API_KEY or VAPI_ASSISTANT_ID not configured")
-        return False
+        msg = "VAPI_API_KEY or VAPI_ASSISTANT_ID is not configured on the backend."
+        logger.warning("Skipping Vapi assistant prompt sync: %s", msg)
+        return False, msg
 
     url = f"https://api.vapi.ai/assistant/{assistant_id}"
     headers = {
@@ -439,7 +440,7 @@ def sync_vapi_assistant_settings(settings: ManagerSettingsPayload) -> bool:
         with urllib_request.urlopen(get_req, timeout=5) as resp:
             assistant_data = json.loads(resp.read().decode("utf-8"))
 
-        model_cfg = assistant_data.get("model") or {}
+        model_cfg = dict(assistant_data.get("model") or {})
         messages = list(model_cfg.get("messages") or [])
         system_content = build_aria_system_prompt(settings)
         updated_messages = []
@@ -458,10 +459,15 @@ def sync_vapi_assistant_settings(settings: ManagerSettingsPayload) -> bool:
         patch_req = urllib_request.Request(url, data=patch_body, headers=headers, method="PATCH")
         with urllib_request.urlopen(patch_req, timeout=5):
             pass
-        return True
-    except (urllib_error.URLError, urllib_error.HTTPError, TimeoutError, ValueError) as exc:
-        logger.warning("Failed to sync Vapi assistant prompt (%s)", type(exc).__name__)
-        return False
+        return True, None
+    except urllib_error.HTTPError as exc:
+        msg = f"Vapi assistant sync failed (HTTP {exc.code})."
+        logger.warning(msg)
+        return False, msg
+    except (urllib_error.URLError, TimeoutError, ValueError) as exc:
+        msg = f"Vapi assistant sync failed ({type(exc).__name__})."
+        logger.warning(msg)
+        return False, msg
 
 
 def serialize_manager_settings(row: dict, include_private: bool = True) -> dict:
@@ -626,10 +632,11 @@ def update_manager_settings(
             reply_length=row["reply_length"],
             custom_instructions=row["custom_instructions"] or "",
         )
-        vapi_synced = sync_vapi_assistant_settings(payload)
+        vapi_synced, vapi_sync_error = sync_vapi_assistant_settings(payload)
         return {
             **serialize_manager_settings(dict(row), include_private=True),
             "vapi_synced": vapi_synced,
+            "vapi_sync_error": vapi_sync_error,
         }
     except Exception:
         db.rollback()
@@ -666,10 +673,11 @@ def reset_manager_settings(
             DEFAULT_MANAGER_SETTINGS.model_dump(),
         ).mappings().one()
         db.commit()
-        vapi_synced = sync_vapi_assistant_settings(DEFAULT_MANAGER_SETTINGS)
+        vapi_synced, vapi_sync_error = sync_vapi_assistant_settings(DEFAULT_MANAGER_SETTINGS)
         return {
             **serialize_manager_settings(dict(row), include_private=True),
             "vapi_synced": vapi_synced,
+            "vapi_sync_error": vapi_sync_error,
         }
     except Exception:
         db.rollback()
@@ -1269,9 +1277,10 @@ def order_lookup(
         t_db = time.perf_counter()
         internal_call_id = get_internal_call_id(db, vapi_call_id)
 
+        normalized_order_id = request.order_id.strip().upper() if request.order_id else ""
         result = get_order_details(
             db=db,
-            order_id=request.order_id,
+            order_id=normalized_order_id,
             phone_last4=request.phone_last4,
             call_id=str(internal_call_id),
         )
@@ -1279,7 +1288,7 @@ def order_lookup(
         outcome = "SUCCESS" if result["success"] else "REJECTED"
         audit_params = {
             "call_id": internal_call_id,
-            "arguments": json.dumps({"order_id": request.order_id}),
+            "arguments": json.dumps({"order_id": normalized_order_id}),
             "result": json.dumps(result),
             "execution_status": outcome,
         }
@@ -1374,9 +1383,10 @@ def order_cancellation(
         t_db = time.perf_counter()
         internal_call_id = get_internal_call_id(db, vapi_call_id)
 
+        normalized_order_id = request.order_id.strip().upper() if request.order_id else ""
         result = cancel_order(
             db=db,
-            order_id=request.order_id,
+            order_id=normalized_order_id,
             phone_last4=request.phone_last4,
             confirmed=request.confirmed,
             commit=False,
@@ -1387,7 +1397,7 @@ def order_cancellation(
         audit_params = {
             "call_id": internal_call_id,
             "arguments": json.dumps({
-                "order_id": request.order_id,
+                "order_id": normalized_order_id,
                 "confirmed": request.confirmed,
             }),
             "result": json.dumps(result),

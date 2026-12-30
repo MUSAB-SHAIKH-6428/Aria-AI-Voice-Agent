@@ -16,12 +16,39 @@ VERIFICATION_LOCKOUT_MESSAGE = (
 )
 
 
+def acquire_verification_locks(
+    db: Session,
+    call_id: str | None,
+    order_id: str | None,
+) -> None:
+    """Acquire deterministic transaction-scoped Postgres advisory locks for atomic lockout."""
+    bind = getattr(db, "bind", None)
+    dialect_name = getattr(getattr(bind, "dialect", None), "name", None)
+    if dialect_name != "postgresql":
+        return
+
+    lock_keys: list[str] = []
+    if call_id:
+        lock_keys.append(f"verify_call:{call_id}")
+    if order_id:
+        lock_keys.append(f"verify_order:{order_id}")
+
+    for key in sorted(lock_keys):
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+            {"lock_key": key},
+        )
+
+
 def is_verification_locked(
     db: Session,
     call_id: str | None,
     order_id: str | None,
 ) -> bool:
     """Return True if call_id or order_id has reached the failed-verification threshold."""
+    normalized_order_id = order_id.strip().upper() if order_id else ""
+    acquire_verification_locks(db, call_id, normalized_order_id or None)
+
     if call_id:
         call_failures = db.execute(
             text("""
@@ -37,17 +64,17 @@ def is_verification_locked(
         if call_failures >= MAX_FAILED_VERIFICATION_ATTEMPTS:
             return True
 
-    if order_id:
+    if normalized_order_id:
         order_failures = db.execute(
             text("""
                 SELECT COUNT(*)
                 FROM tool_executions
-                WHERE UPPER(COALESCE(arguments->>'order_id', '')) = :order_id
+                WHERE UPPER(TRIM(COALESCE(arguments->>'order_id', ''))) = :order_id
                   AND tool_name IN ('get_order_details', 'cancel_order')
                   AND COALESCE(result->>'verification_failed', 'false') = 'true'
                   AND executed_at >= NOW() - INTERVAL '15 minutes'
             """),
-            {"order_id": order_id},
+            {"order_id": normalized_order_id},
         ).scalar() or 0
         if order_failures >= MAX_FAILED_VERIFICATION_ATTEMPTS:
             return True

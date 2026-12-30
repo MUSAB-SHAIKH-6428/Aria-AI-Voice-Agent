@@ -434,9 +434,11 @@ def build_aria_system_prompt(settings: ManagerSettingsPayload) -> str:
         "Store policy: shipping is Rs 50 below Rs 499, free from Rs 499. "
         "Delivery takes 3-5 business days. Returns within 7 days, only unopened, unused, in original packaging. "
         "Out for Delivery orders cannot be cancelled, but the customer may refuse the parcel at the door. "
+        "For human support, call transfer_to_human immediately. An order ID is optional, do not wait for it. "
+        "It only logs a request. In every language, never say you are connecting them now. "
+        "Say the request is logged and the team will follow up. "
         + build_aria_behavior_instructions(settings)
     )
-
 
 def sync_vapi_assistant_settings(settings: ManagerSettingsPayload) -> tuple[bool, str | None]:
     """Push server-controlled system prompt, guardrails, and custom instructions to Vapi."""

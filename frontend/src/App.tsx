@@ -961,7 +961,7 @@ export default function App() {
           </div>
           <aside className="console-side"><div className="panel"><div className="panel-heading"><div><h3>Session details</h3><p>Current call information</p></div></div>
             <div className="detail-row"><span>Call status</span><strong>{status}</strong></div><div className="detail-row"><span>Call reference</span><strong>{activeVapiId ? `${activeVapiId.slice(0, 12)}…` : 'Not started'}</strong></div><div className="detail-row"><span>Database record</span><strong>{pendingFinalizeId ? 'Needs finalization' : activeCallId ? 'Created' : 'Pending'}</strong></div><div className="detail-row"><span>Unsaved transcripts</span><strong>{transcriptFailures}</strong></div><div className="detail-row"><span>Backend</span><strong>{backend}</strong></div></div>
-            <div className="panel guidance-panel"><h3>Testing checklist</h3><ul><li>Look up a sample order with ID and phone digits.</li><li>Try incorrect verification digits.</li><li>Cancel a Processing order.</li><li>Try cancelling a shipped order.</li><li>Report a damaged product to test handoff.</li><li>Switch between English and Hindi.</li><li>Test the silence check-in and polite ending.</li></ul></div></aside>
+          </aside>
         </section>}
 
         {tab === 'manager' && <>

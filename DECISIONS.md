@@ -2,7 +2,7 @@
 
 ## Target user
 - Support manager at a small skincare store. 
-- TODO : their problem.
+- TODO : A browser-based voice agent that handles customer calls for a skincare brand, plus a control panel that changes how the agent speaks.
 
 ## What I have done : 
 1. **Backend enforces the rules, not the prompt.** 

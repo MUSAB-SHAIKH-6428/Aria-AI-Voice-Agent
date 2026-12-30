@@ -269,33 +269,14 @@ export function mapTranscriptSpeaker(role: unknown): 'CUSTOMER' | 'ARIA' | 'SYST
   return null
 }
 
+
 export function buildAssistantOverrides(
   internalCallId: string,
   settings: ManagerSettings,
 ): VapiAssistantOverrides {
-  const behaviorInstructions = buildAriaBehaviorInstructions(settings)
   return {
-    voice: {
-      provider: 'openai',
-      voiceId: settings.voice,
-      speed: settings.speed,
-    },
-    transcriber: {
-      provider: 'deepgram',
-      model: 'nova-2',
-      language: mapLanguageToDeepgram(settings.language),
-    },
-    metadata: {
-      internal_call_id: internalCallId,
-    },
     variableValues: {
       internal_call_id: internalCallId,
-      preferred_tone: settings.tone,
-      preferred_language: settings.language,
-      preferred_reply_length: settings.reply_length,
-      speaking_speed: String(settings.speed),
-      custom_instructions: settings.custom_instructions.trim(),
-      behavior_instructions: behaviorInstructions,
     },
   }
 }

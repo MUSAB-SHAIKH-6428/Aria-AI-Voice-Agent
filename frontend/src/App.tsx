@@ -764,7 +764,7 @@ export default function App() {
 
       const session = await vapi.current.start(
         ASSISTANT_ID,
-        buildAssistantOverrides(record.call_id, activeSettings),
+        buildAssistantOverrides(record.call_id),
       )
       const id = session?.id || session?.call?.id
       if (!id) {

@@ -272,7 +272,6 @@ export function mapTranscriptSpeaker(role: unknown): 'CUSTOMER' | 'ARIA' | 'SYST
 
 export function buildAssistantOverrides(
   internalCallId: string,
-  settings: ManagerSettings,
 ): VapiAssistantOverrides {
   return {
     variableValues: {
